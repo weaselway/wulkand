@@ -352,6 +352,8 @@ main(int argc, char **argv)
       return 2;
    }
    SetUnhandledExceptionFilter(on_crash);
+   /* the task scheduler starts programs below normal, and every frame waits for this one */
+   SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
    InitializeCriticalSection(&send_lock);
    WSADATA wsa;
    if (WSAStartup(MAKEWORD(2, 2), &wsa))
