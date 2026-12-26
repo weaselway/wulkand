@@ -19,6 +19,7 @@ int main(void)
 	CHECK(vkCreateInstance(&(VkInstanceCreateInfo){ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
 		.pApplicationInfo = &app }, NULL, &inst));
 	vkEnumeratePhysicalDevices(inst, &n, &phys);
+	if (!n) { printf("no Vulkan device\n"); exit(1); }
 	VkPhysicalDeviceProperties props; vkGetPhysicalDeviceProperties(phys, &props);
 	printf("%s\n", props.deviceName);
 
