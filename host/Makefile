@@ -2,7 +2,7 @@
 V    := ../third_party/virglrenderer/src
 B    := ../build/host
 CC   := x86_64-w64-mingw32-gcc
-INC  := -include config.h -Icompat -I$(B)/gen -I$(B)/vk -I$(V) -I$(V)/mesa -I$(V)/mesa/compat -I$(V)/mesa/pipe -I$(V)/venus
+INC  := -I. -include config.h -Icompat -I$(B)/gen -I$(B)/vk -I$(V) -I$(V)/mesa -I$(V)/mesa/compat -I$(V)/mesa/pipe -I$(V)/venus
 CFLAGS := -O2 -g -std=gnu11 -fno-strict-aliasing -D_WIN32_WINNT=0x0A00 $(INC) -MMD -MP \
           -Wall -Wno-unused-function -Werror=implicit-function-declaration -Werror=incompatible-pointer-types
 LIBS := -static -lws2_32 -lpthread -ldxguid -lole32
@@ -12,6 +12,7 @@ VSRC := $(wildcard $(V)/venus/*.c) $(V)/mman_win32.c $(V)/virgl_util.c \
 SRC  := $(wildcard *.c)
 OBJ  := $(patsubst $(V)/%.c,$(B)/v/%.o,$(VSRC)) $(SRC:%.c=$(B)/%.o)
 
+all: $(B)/wulkan-host.exe
 $(B)/wulkan-host.exe: $(OBJ)
 	$(CC) -o $@ $^ $(LIBS)
 
@@ -31,3 +32,7 @@ $(B)/%.o: %.c
 clean:
 	rm -rf $(B)
 -include $(OBJ:.o=.d)
+.PHONY: all test clean
+test: $(B)/pool_test.exe
+$(B)/pool_test.exe: wk_pool.c wk_pool.h
+	$(CC) -O2 -g -DWK_POOL_TEST -o $@ $< -static
