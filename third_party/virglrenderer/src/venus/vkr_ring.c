@@ -189,13 +189,16 @@ vkr_ring_now(void)
    return ns_per_sec * now.tv_sec + now.tv_nsec;
 }
 
-#ifdef _WIN32
-static _Thread_local HANDLE relax_timer; /* closed when the ring thread ends */
-#endif
-
 static void
 vkr_ring_relax(uint32_t *iter)
 {
+#ifdef _WIN32
+   /* Even a high-resolution timer sleeps about 500us, longer than a whole frame, so
+    * only yield. The ring thread blocks on ring->cond after ring->idle_timeout.
+    */
+   (void)iter;
+   thrd_yield();
+#else
    /* TODO do better */
    const uint32_t busy_wait_order = 4;
    const uint32_t base_sleep_us = 10;
@@ -209,39 +212,7 @@ vkr_ring_relax(uint32_t *iter)
    const uint32_t shift = util_last_bit(*iter) - busy_wait_order - 1;
    const uint32_t us = base_sleep_us << shift;
 
-#ifdef _WIN32
-   /* Use a high-resolution waitable timer so sub-millisecond requests are
-    * actually honored. Plain Sleep / clock_nanosleep round to the system
-    * timer tick, which is 15.625ms by default and 1ms with timeBeginPeriod
-    * (set in virgl_renderer_init). Even 1ms is too coarse for the early
-    * exponential backoff steps (10us, 20us, 40us, ...). A waitable timer
-    * with SetWaitableTimerEx + 100ns relative delays gets ~50us actual
-    * resolution on modern Windows, which keeps the ring monitor responsive
-    * to short bursts of guest activity instead of oversleeping into the
-    * next frame.
-    *
-    * Falling back to Sleep((us+999)/1000) when the timer can't be created
-    * just preserves the previous millisecond-granularity behavior. */
-   if (!relax_timer) {
-      relax_timer = CreateWaitableTimerExW(
-         NULL, NULL,
-         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION | CREATE_WAITABLE_TIMER_MANUAL_RESET,
-         TIMER_ALL_ACCESS);
-      if (!relax_timer) {
-         /* Older Windows: fall back to default-resolution timer. */
-         relax_timer = CreateWaitableTimerW(NULL, TRUE, NULL);
-      }
-   }
-   if (relax_timer) {
-      LARGE_INTEGER due;
-      due.QuadPart = -(LONGLONG)us * 10; /* 100ns units, negative = relative */
-      if (SetWaitableTimer(relax_timer, &due, 0, NULL, NULL, FALSE)) {
-         WaitForSingleObject(relax_timer, INFINITE);
-         return;
-      }
-   }
-   Sleep((us + 999) / 1000);
-#elif defined(__APPLE__)
+#if defined(__APPLE__)
    /* macOS does not implement clock_nanosleep; a unified path is TBD */
    const struct timespec ts = {
       .tv_sec = us / 1000000,
@@ -254,6 +225,7 @@ vkr_ring_relax(uint32_t *iter)
       .tv_nsec = (us % 1000000) * 1000,
    };
    clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
+#endif
 #endif
 }
 
@@ -397,10 +369,6 @@ out:
       vkr_context_on_ring_fatal(ctx);
    }
 
-#ifdef _WIN32
-   if (relax_timer)
-      CloseHandle(relax_timer);
-#endif
    return ret;
 }
 
