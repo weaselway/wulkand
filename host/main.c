@@ -330,6 +330,10 @@ connect_to_vm(const char *vm_id, unsigned port)
       sock = socket(AF_HYPERV, SOCK_STREAM, HV_PROTOCOL_RAW);
       if (sock == INVALID_SOCKET)
          die("no Hyper-V sockets");
+      /* without this an attempt hangs for minutes when wulkand is not up yet */
+      const ULONG timeout_ms = 1000;
+      setsockopt(sock, HV_PROTOCOL_RAW, 1 /* HVSOCKET_CONNECT_TIMEOUT */,
+                 (const char *)&timeout_ms, sizeof(timeout_ms));
       if (!connect(sock, (struct sockaddr *)&addr, sizeof(addr)))
          return;
       if (first)

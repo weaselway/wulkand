@@ -2,3 +2,5 @@ ref/
 build/
 guest/wulkand
 spike/clip_*.h
+test/*.h
+test/dmabuf
