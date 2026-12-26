@@ -431,9 +431,13 @@ static void wk_bo_close(struct drm_gem_object *obj, struct drm_file *drm_file)
 
 static void wk_bo_free(struct drm_gem_object *obj)
 {
-	wk_send_res(to_wk_dev(obj->dev), WK_RES_UNREF, 0, to_wk_bo(obj)->res);
+	struct drm_device *drm = obj->dev;
+
+	wk_send_res(to_wk_dev(drm), WK_RES_UNREF, 0, to_wk_bo(obj)->res);
 	drm_gem_object_release(obj);
 	kfree(to_wk_bo(obj));
+	drm_dev_put(drm);
+	module_put(THIS_MODULE);
 }
 
 static const struct drm_gem_object_funcs wk_bo_funcs = {
@@ -626,6 +630,9 @@ static int wk_ioctl_create_blob(struct drm_device *drm, void *data,
 	bo->pool_offset = req.reply.pool_offset;
 	bo->base.funcs = &wk_bo_funcs;
 	drm_gem_private_object_init(drm, &bo->base, PAGE_ALIGN(args->size));
+	/* a mapping holds the pool file instead of the DRM file, so the buffer must do this */
+	drm_dev_get(drm);
+	__module_get(THIS_MODULE);
 	if (bo->pool_offset != WK_NO_OFFSET &&
 	    (bo->pool_offset > wk->pool_size ||
 	     bo->base.size > wk->pool_size - bo->pool_offset))

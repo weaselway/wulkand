@@ -4,7 +4,7 @@
 #ifndef WULKAN_PROTO_H
 #define WULKAN_PROTO_H
 
-#ifdef __KERNEL__
+#ifdef __linux__
 #include <linux/types.h>
 #else
 #include <stdint.h>
