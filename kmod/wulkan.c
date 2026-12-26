@@ -11,7 +11,6 @@
 #include <linux/dma-resv.h>
 #include <linux/file.h>
 #include <linux/fs.h>
-#include <linux/kthread.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/net.h>
@@ -19,6 +18,7 @@
 #include <linux/poll.h>
 #include <linux/sync_file.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 #include <linux/xarray.h>
 #include <net/sock.h>
 
@@ -45,8 +45,17 @@ struct wk_dev {
 	u32 capset_size;
 
 	struct socket *sock;
-	struct task_struct *rx, *tx;
-	wait_queue_head_t wait;	/* tx thread and poll() */
+	void (*sk_data_ready)(struct sock *sk);
+	void (*sk_state_change)(struct sock *sk);
+	struct work_struct rx_work, tx_work;
+	wait_queue_head_t wait;	/* woken when the connection is gone */
+
+	/* the message that rx_work is reading */
+	struct {
+		struct wk_msg msg;
+		struct wk_blob_created reply;
+	} rx;
+	u32 rx_len;
 
 	/*
 	 * Protects everything below and the fence lists of the files. Fence ids are
@@ -55,6 +64,7 @@ struct wk_dev {
 	spinlock_t lock;
 	bool dead;
 	struct list_head tx_queue;
+	bool sending;	/* somebody takes messages from the queue and sends them */
 	struct xarray files;	/* context id to struct wk_file */
 	struct xarray requests;	/* resource id to struct wk_request */
 	u32 last_ctx, last_res;
@@ -83,6 +93,7 @@ struct wk_bo {
 
 struct wk_tx {
 	struct list_head node;
+	size_t sent;
 	struct wk_msg msg;	/* payload follows */
 };
 
@@ -117,7 +128,71 @@ static void wk_tx_queue_locked(struct wk_dev *wk, struct wk_tx *tx)
 {
 	lockdep_assert_held(&wk->lock);
 	list_add_tail(&tx->node, &wk->tx_queue);
-	wake_up(&wk->wait);
+}
+
+/* Returns false if the socket is full, which cannot happen without MSG_DONTWAIT. */
+static bool wk_tx_send(struct wk_dev *wk, struct wk_tx *tx, int flags)
+{
+	size_t len = sizeof(tx->msg) + tx->msg.len;
+
+	while (tx->sent < len) {
+		struct kvec vec = { (u8 *)&tx->msg + tx->sent, len - tx->sent };
+		struct msghdr msg = { .msg_flags = MSG_NOSIGNAL | flags };
+		int n = kernel_sendmsg(wk->sock, &msg, &vec, 1, vec.iov_len);
+
+		if (n == -EAGAIN)
+			return false;
+		if (n <= 0)
+			break; /* rx_work notices that the connection is gone */
+		tx->sent += n;
+	}
+	return true;
+}
+
+/* Sends the queued messages. The caller has set wk->sending. */
+static void wk_tx_drain(struct wk_dev *wk, int flags)
+{
+	struct wk_tx *tx;
+	bool sent;
+
+	spin_lock(&wk->lock);
+	while ((tx = list_first_entry_or_null(&wk->tx_queue, struct wk_tx, node))) {
+		list_del(&tx->node);
+		spin_unlock(&wk->lock);
+		sent = wk_tx_send(wk, tx, flags);
+		if (sent)
+			kvfree(tx);
+		spin_lock(&wk->lock);
+		if (!sent) {
+			list_add(&tx->node, &wk->tx_queue);
+			if (wk->dead)
+				break;
+			/* it waits for space and keeps wk->sending until then */
+			queue_work(system_highpri_wq, &wk->tx_work);
+			spin_unlock(&wk->lock);
+			return;
+		}
+	}
+	wk->sending = false;
+	spin_unlock(&wk->lock);
+}
+
+static void wk_tx_work(struct work_struct *work)
+{
+	wk_tx_drain(container_of(work, struct wk_dev, tx_work), 0);
+}
+
+/* Sends the queued messages without waiting, unless another thread does that already. */
+static void wk_tx_flush(struct wk_dev *wk)
+{
+	bool busy;
+
+	spin_lock(&wk->lock);
+	busy = wk->sending;
+	wk->sending = true;
+	spin_unlock(&wk->lock);
+	if (!busy)
+		wk_tx_drain(wk, MSG_DONTWAIT);
 }
 
 static int wk_send(struct wk_dev *wk, struct wk_tx *tx)
@@ -131,9 +206,12 @@ static int wk_send(struct wk_dev *wk, struct wk_tx *tx)
 	if (!dead)
 		wk_tx_queue_locked(wk, tx);
 	spin_unlock(&wk->lock);
-	if (dead)
+	if (dead) {
 		kvfree(tx);
-	return dead ? -ENODEV : 0;
+		return -ENODEV;
+	}
+	wk_tx_flush(wk);
+	return 0;
 }
 
 static int wk_send_res(struct wk_dev *wk, u32 type, u32 ctx, u32 res)
@@ -213,21 +291,6 @@ static void wk_set_dead(struct wk_dev *wk)
 	wake_up_all(&wk->wait);
 }
 
-static int wk_recv(struct wk_dev *wk, void *buf, size_t len)
-{
-	while (len) {
-		struct kvec vec = { buf, len };
-		struct msghdr msg = {};
-		int n = kernel_recvmsg(wk->sock, &msg, &vec, 1, len, 0);
-
-		if (n <= 0)
-			return n ? n : -ECONNRESET;
-		buf += n;
-		len -= n;
-	}
-	return 0;
-}
-
 static void wk_handle_blob_created(struct wk_dev *wk, u32 res,
 				   const struct wk_blob_created *reply)
 {
@@ -246,90 +309,130 @@ static void wk_handle_blob_created(struct wk_dev *wk, u32 res,
 		wk_send_res(wk, WK_RES_UNREF, 0, res);
 }
 
-static void wk_wait_for_stop(void)
+static bool wk_handle_msg(struct wk_dev *wk)
 {
-	set_current_state(TASK_INTERRUPTIBLE);
-	while (!kthread_should_stop()) {
-		schedule();
-		set_current_state(TASK_INTERRUPTIBLE);
+	const struct wk_msg *msg = &wk->rx.msg;
+	struct wk_file *file;
+	LIST_HEAD(fences);
+
+	if (msg->type == WK_BLOB_CREATED) {
+		wk_handle_blob_created(wk, msg->seq, &wk->rx.reply);
+	} else if (msg->type == WK_FENCE && msg->ring < WK_MAX_RINGS) {
+		spin_lock(&wk->lock);
+		file = xa_load(&wk->files, msg->ctx);
+		if (file)
+			wk_take_fences_locked(file, msg->ring, msg->seq, &fences);
+		spin_unlock(&wk->lock);
+		wk_signal_fences(&fences, 0);
+	} else {
+		return false;
 	}
-	__set_current_state(TASK_RUNNING);
+	return true;
 }
 
-static int wk_rx_thread(void *data)
+/*
+ * Runs on the CPU that got the interrupt: waking a thread on another CPU, which is
+ * usually halted, takes over 20 us.
+ */
+static void wk_rx_work(struct work_struct *work)
 {
-	struct wk_dev *wk = data;
+	struct wk_dev *wk = container_of(work, struct wk_dev, rx_work);
+	const struct wk_msg *msg = &wk->rx.msg;
 
+	if (READ_ONCE(wk->dead))
+		return;
 	for (;;) {
-		struct wk_blob_created reply;
-		struct wk_file *file;
-		struct wk_msg msg;
-		LIST_HEAD(fences);
+		size_t len = sizeof(*msg);
+		struct msghdr hdr = {};
+		struct kvec vec;
+		int n;
 
-		if (wk_recv(wk, &msg, sizeof(msg)))
-			break;
-		if (msg.type == WK_BLOB_CREATED && msg.len == sizeof(reply)) {
-			if (wk_recv(wk, &reply, sizeof(reply)))
+		if (wk->rx_len >= sizeof(*msg)) {
+			if (msg->len != (msg->type == WK_BLOB_CREATED ? sizeof(wk->rx.reply) : 0))
 				break;
-			wk_handle_blob_created(wk, msg.seq, &reply);
-		} else if (msg.type == WK_FENCE && !msg.len && msg.ring < WK_MAX_RINGS) {
-			spin_lock(&wk->lock);
-			file = xa_load(&wk->files, msg.ctx);
-			if (file)
-				wk_take_fences_locked(file, msg.ring, msg.seq, &fences);
-			spin_unlock(&wk->lock);
-			wk_signal_fences(&fences, 0);
-		} else {
-			drm_err(&wk->drm, "bad message %u from the host\n", msg.type);
-			break;
+			len += msg->len;
 		}
+		if (wk->rx_len == len) {
+			if (!wk_handle_msg(wk))
+				break;
+			wk->rx_len = 0;
+			continue;
+		}
+		vec.iov_base = (u8 *)&wk->rx + wk->rx_len;
+		vec.iov_len = len - wk->rx_len;
+		n = kernel_recvmsg(wk->sock, &hdr, &vec, 1, vec.iov_len, MSG_DONTWAIT);
+		if (n == -EAGAIN)
+			return;
+		if (n <= 0) {
+			drm_info(&wk->drm, "connection to the host is gone\n");
+			wk_set_dead(wk);
+			return;
+		}
+		wk->rx_len += n;
 	}
-
-	drm_info(&wk->drm, "connection to the host is gone\n");
+	drm_err(&wk->drm, "bad message %u from the host\n", msg->type);
 	wk_set_dead(wk);
-	wk_wait_for_stop();
-	return 0;
 }
 
-static struct wk_tx *wk_tx_next(struct wk_dev *wk)
+static void wk_sk_data_ready(struct sock *sk)
 {
-	struct wk_tx *tx;
+	struct wk_dev *wk;
 
-	spin_lock(&wk->lock);
-	tx = list_first_entry_or_null(&wk->tx_queue, struct wk_tx, node);
-	if (tx)
-		list_del(&tx->node);
-	spin_unlock(&wk->lock);
-	return tx;
+	read_lock_bh(&sk->sk_callback_lock);
+	wk = sk->sk_user_data;
+	if (wk)
+		queue_work(system_highpri_wq, &wk->rx_work);
+	read_unlock_bh(&sk->sk_callback_lock);
 }
 
-static int wk_tx_thread(void *data)
+static void wk_sk_state_change(struct sock *sk)
 {
-	struct wk_dev *wk = data;
-	struct wk_tx *tx;
+	struct wk_dev *wk;
 
-	while (!kthread_should_stop()) {
-		wait_event_interruptible(wk->wait, !list_empty(&wk->tx_queue) ||
-						   kthread_should_stop());
-		while ((tx = wk_tx_next(wk))) {
-			u8 *buf = (u8 *)&tx->msg;
-			size_t len = sizeof(tx->msg) + tx->msg.len;
-
-			/* errors: the rx thread notices that the connection is gone */
-			while (len) {
-				struct kvec vec = { buf, len };
-				struct msghdr msg = { .msg_flags = MSG_NOSIGNAL };
-				int n = kernel_sendmsg(wk->sock, &msg, &vec, 1, len);
-
-				if (n <= 0)
-					break;
-				buf += n;
-				len -= n;
-			}
-			kvfree(tx);
-		}
+	read_lock_bh(&sk->sk_callback_lock);
+	wk = sk->sk_user_data;
+	if (wk) {
+		wk->sk_state_change(sk); /* tx_work may sleep in sendmsg */
+		queue_work(system_highpri_wq, &wk->rx_work);
 	}
+	read_unlock_bh(&sk->sk_callback_lock);
+}
+
+static int wk_connect(struct wk_dev *wk)
+{
+	struct sock *sk = wk->sock->sk;
+
+	write_lock_bh(&sk->sk_callback_lock);
+	if (sk->sk_user_data) {
+		write_unlock_bh(&sk->sk_callback_lock);
+		return -EBUSY;
+	}
+	sk->sk_user_data = wk;
+	wk->sk_data_ready = sk->sk_data_ready;
+	wk->sk_state_change = sk->sk_state_change;
+	sk->sk_data_ready = wk_sk_data_ready;
+	sk->sk_state_change = wk_sk_state_change;
+	write_unlock_bh(&sk->sk_callback_lock);
+
+	/* for what arrived before */
+	queue_work(system_highpri_wq, &wk->rx_work);
 	return 0;
+}
+
+static void wk_disconnect(struct wk_dev *wk)
+{
+	struct sock *sk = wk->sock->sk;
+
+	write_lock_bh(&sk->sk_callback_lock);
+	sk->sk_data_ready = wk->sk_data_ready;
+	sk->sk_state_change = wk->sk_state_change;
+	sk->sk_user_data = NULL;
+	write_unlock_bh(&sk->sk_callback_lock);
+
+	wk_set_dead(wk); /* nobody queues tx_work after this */
+	kernel_sock_shutdown(wk->sock, SHUT_RDWR);
+	cancel_work_sync(&wk->rx_work);
+	cancel_work_sync(&wk->tx_work);
 }
 
 /* buffers */
@@ -896,6 +999,7 @@ static int wk_ioctl_execbuffer(struct drm_device *drm, void *data, struct drm_fi
 	wk_tx_queue_locked(wk, s.tx);
 	s.tx = NULL;
 	spin_unlock(&wk->lock);
+	wk_tx_flush(wk);
 
 	for (u32 i = 0; i < s.num_out; i++) {
 		struct wk_out_sync *out = &s.out[i];
@@ -998,9 +1102,9 @@ struct wk_ctl {
 static void wk_dev_release(struct drm_device *drm, void *unused)
 {
 	struct wk_dev *wk = to_wk_dev(drm);
-	struct wk_tx *tx;
+	struct wk_tx *tx, *tmp;
 
-	while ((tx = wk_tx_next(wk)))
+	list_for_each_entry_safe(tx, tmp, &wk->tx_queue, node)
 		kvfree(tx);
 	xa_destroy(&wk->files);
 	xa_destroy(&wk->requests);
@@ -1032,6 +1136,8 @@ static int wk_ctl_start(struct wk_ctl *ctl, const struct wk_start *args)
 	spin_lock_init(&wk->lock);
 	init_waitqueue_head(&wk->wait);
 	INIT_LIST_HEAD(&wk->tx_queue);
+	INIT_WORK(&wk->rx_work, wk_rx_work);
+	INIT_WORK(&wk->tx_work, wk_tx_work);
 	xa_init(&wk->files);
 	xa_init(&wk->requests);
 	err = drmm_add_action_or_reset(&wk->drm, wk_dev_release, NULL);
@@ -1059,29 +1165,19 @@ static int wk_ctl_start(struct wk_ctl *ctl, const struct wk_start *args)
 		goto err_put;
 	}
 
-	wk->tx = kthread_run(wk_tx_thread, wk, "wulkan-tx");
-	if (IS_ERR(wk->tx)) {
-		err = PTR_ERR(wk->tx);
+	err = wk_connect(wk);
+	if (err)
+		goto err_put;
+	err = drm_dev_register(&wk->drm, 0);
+	if (err) {
+		wk_disconnect(wk);
 		goto err_put;
 	}
-	wk->rx = kthread_run(wk_rx_thread, wk, "wulkan-rx");
-	if (IS_ERR(wk->rx)) {
-		err = PTR_ERR(wk->rx);
-		goto err_tx;
-	}
-	err = drm_dev_register(&wk->drm, 0);
-	if (err)
-		goto err_rx;
 
 	ctl->pdev = pdev;
 	ctl->wk = wk;
 	return 0;
 
-err_rx:
-	kernel_sock_shutdown(wk->sock, SHUT_RDWR);
-	kthread_stop(wk->rx);
-err_tx:
-	kthread_stop(wk->tx);
 err_put:
 	drm_dev_put(&wk->drm);
 	platform_device_unregister(pdev);
@@ -1137,9 +1233,7 @@ static int wk_ctl_release(struct inode *inode, struct file *filp)
 
 	if (wk) {
 		drm_dev_unplug(&wk->drm);
-		kernel_sock_shutdown(wk->sock, SHUT_RDWR);
-		kthread_stop(wk->rx); /* it sets wk->dead */
-		kthread_stop(wk->tx);
+		wk_disconnect(wk);
 		drm_dev_put(&wk->drm);
 		platform_device_unregister(ctl->pdev);
 	}
