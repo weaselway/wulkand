@@ -430,10 +430,32 @@ vkr_dispatch_vkCmdResetEvent(UNUSED struct vn_dispatch_context *dispatch,
    VKR_CMD_CALL(CmdResetEvent, args, args->event, args->stageMask);
 }
 
+/* Windows has no foreign queues. The other side of a transfer is always another VkDevice
+ * of this process, which is what VK_QUEUE_FAMILY_EXTERNAL stands for.
+ */
+#define VKR_FIX_QUEUE_FAMILIES(count, barriers)                                          \
+   for (uint32_t _i = 0; _i < (count); _i++) {                                           \
+      uint32_t *_src = (uint32_t *)&(barriers)[_i].srcQueueFamilyIndex;                  \
+      uint32_t *_dst = (uint32_t *)&(barriers)[_i].dstQueueFamilyIndex;                  \
+      if (*_src == VK_QUEUE_FAMILY_FOREIGN_EXT)                                          \
+         *_src = VK_QUEUE_FAMILY_EXTERNAL;                                               \
+      if (*_dst == VK_QUEUE_FAMILY_FOREIGN_EXT)                                          \
+         *_dst = VK_QUEUE_FAMILY_EXTERNAL;                                               \
+   }
+
+static void
+vkr_fix_dependency_info(const VkDependencyInfo *info)
+{
+   VKR_FIX_QUEUE_FAMILIES(info->bufferMemoryBarrierCount, info->pBufferMemoryBarriers);
+   VKR_FIX_QUEUE_FAMILIES(info->imageMemoryBarrierCount, info->pImageMemoryBarriers);
+}
+
 static void
 vkr_dispatch_vkCmdWaitEvents(UNUSED struct vn_dispatch_context *dispatch,
                              struct vn_command_vkCmdWaitEvents *args)
 {
+   VKR_FIX_QUEUE_FAMILIES(args->bufferMemoryBarrierCount, args->pBufferMemoryBarriers);
+   VKR_FIX_QUEUE_FAMILIES(args->imageMemoryBarrierCount, args->pImageMemoryBarriers);
    VKR_CMD_CALL(CmdWaitEvents, args, args->eventCount, args->pEvents, args->srcStageMask,
                 args->dstStageMask, args->memoryBarrierCount, args->pMemoryBarriers,
                 args->bufferMemoryBarrierCount, args->pBufferMemoryBarriers,
@@ -444,6 +466,8 @@ static void
 vkr_dispatch_vkCmdPipelineBarrier(UNUSED struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkCmdPipelineBarrier *args)
 {
+   VKR_FIX_QUEUE_FAMILIES(args->bufferMemoryBarrierCount, args->pBufferMemoryBarriers);
+   VKR_FIX_QUEUE_FAMILIES(args->imageMemoryBarrierCount, args->pImageMemoryBarriers);
    VKR_CMD_CALL(CmdPipelineBarrier, args, args->srcStageMask, args->dstStageMask,
                 args->dependencyFlags, args->memoryBarrierCount, args->pMemoryBarriers,
                 args->bufferMemoryBarrierCount, args->pBufferMemoryBarriers,
@@ -811,6 +835,7 @@ static void
 vkr_dispatch_vkCmdPipelineBarrier2(UNUSED struct vn_dispatch_context *ctx,
                                    struct vn_command_vkCmdPipelineBarrier2 *args)
 {
+   vkr_fix_dependency_info(args->pDependencyInfo);
    VKR_CMD_CALL(CmdPipelineBarrier2, args, args->pDependencyInfo);
 }
 
@@ -825,6 +850,7 @@ static void
 vkr_dispatch_vkCmdSetEvent2(UNUSED struct vn_dispatch_context *ctx,
                             struct vn_command_vkCmdSetEvent2 *args)
 {
+   vkr_fix_dependency_info(args->pDependencyInfo);
    VKR_CMD_CALL(CmdSetEvent2, args, args->event, args->pDependencyInfo);
 }
 
@@ -832,6 +858,8 @@ static void
 vkr_dispatch_vkCmdWaitEvents2(UNUSED struct vn_dispatch_context *ctx,
                               struct vn_command_vkCmdWaitEvents2 *args)
 {
+   for (uint32_t i = 0; i < args->eventCount; i++)
+      vkr_fix_dependency_info(&args->pDependencyInfos[i]);
    VKR_CMD_CALL(CmdWaitEvents2, args, args->eventCount, args->pEvents,
                 args->pDependencyInfos);
 }

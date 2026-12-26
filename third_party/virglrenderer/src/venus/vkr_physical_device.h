@@ -10,6 +10,10 @@
 
 #include "venus-protocol/vn_protocol_renderer_util.h"
 
+/* from drm_fourcc.h, which mingw does not have */
+#define DRM_FORMAT_MOD_LINEAR 0ULL
+#define DRM_FORMAT_MOD_INVALID ((1ULL << 56) - 1)
+
 struct vkr_physical_device {
    struct vkr_object base;
 
@@ -27,34 +31,23 @@ struct vkr_physical_device {
    bool KHR_external_fence_fd;
    bool KHR_external_semaphore_fd;
 
+   bool EXT_external_memory_host;
    bool host_external_memory_win32;
    bool host_external_fence_win32;
    bool host_external_semaphore_win32;
 
-   /* Windows-host synthesis of Linux dma-buf + modifier extensions.
-    * When true, vkr advertises VK_EXT_external_memory_dma_buf and
-    * VK_EXT_image_drm_format_modifier to the guest and internally
-    * translates them to OPAQUE_WIN32 + LINEAR tiling on the host ICD.
-    *
-    * This unblocks guest stacks that require these extensions to
-    * function: ANGLE's Vulkan backend for Chromium's VaapiVideoDecoder,
-    * Zink's dma-buf export for Wayland presentation, and any Mesa
-    * consumer that checks for dma-buf Vulkan interop before taking
-    * the accelerated path.
-    */
-   bool dma_buf_shim_active;
    /* True when the extension was advertised by vkr but not by the host
     * ICD. CreateDevice must NOT pass these names to the host ICD.
     */
    bool EXT_external_memory_dma_buf_synthesized;
    bool EXT_image_drm_format_modifier_synthesized;
+   bool EXT_queue_family_foreign_synthesized;
 
    VkPhysicalDeviceMemoryProperties memory_properties;
    VkPhysicalDeviceIDProperties id_properties;
-   bool is_dma_buf_fd_export_supported;
-   bool is_opaque_fd_export_supported;
-   void *gbm_device;
-   int udmabuf_dev_fd;
+
+   /* DRM format modifier that stands for the optimal tiling of this driver and device */
+   uint64_t private_modifier;
 
    VkQueueFamilyProperties *queue_family_properties;
    uint32_t queue_family_property_count;
@@ -62,6 +55,18 @@ struct vkr_physical_device {
    struct list_head devices;
 };
 VKR_DEFINE_OBJECT_CAST(physical_device, VK_OBJECT_TYPE_PHYSICAL_DEVICE, VkPhysicalDevice)
+
+static inline uint32_t
+vkr_physical_device_host_visible_types(const struct vkr_physical_device *physical_dev)
+{
+   uint32_t bits = 0;
+   for (uint32_t i = 0; i < physical_dev->memory_properties.memoryTypeCount; i++) {
+      if (physical_dev->memory_properties.memoryTypes[i].propertyFlags &
+          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+         bits |= 1u << i;
+   }
+   return bits;
+}
 
 void
 vkr_context_init_physical_device_dispatch(struct vkr_context *ctx);

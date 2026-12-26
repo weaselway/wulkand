@@ -8,8 +8,6 @@
 
 #include "vkr_common.h"
 
-struct gbm_bo;
-
 struct vkr_device_memory {
    struct vkr_object base;
 
@@ -18,13 +16,9 @@ struct vkr_device_memory {
    bool might_export;
 
    uint32_t property_flags;
-   uint32_t valid_fd_types;
 
-   /* gbm bo backing non-external mappable memory */
-   struct gbm_bo *gbm_bo;
-
-   /* udmabuf backing non-external mappable memory */
-   int udmabuf_fd;
+   /* pool memory behind this allocation, NULL if the driver allocated it */
+   struct wk_block *block;
 
    uint64_t allocation_size;
    uint32_t memory_type_index;
@@ -35,9 +29,6 @@ VKR_DEFINE_OBJECT_CAST(device_memory, VK_OBJECT_TYPE_DEVICE_MEMORY, VkDeviceMemo
 
 void
 vkr_context_init_device_memory_dispatch(struct vkr_context *ctx);
-
-void
-vkr_device_memory_release(struct vkr_device_memory *mem);
 
 bool
 vkr_device_memory_export_blob(struct vkr_device_memory *mem,

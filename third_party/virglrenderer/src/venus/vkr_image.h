@@ -8,20 +8,31 @@
 
 #include "vkr_common.h"
 
+struct vkr_physical_device;
+
+/* How an image is shared with other contexts. */
+enum vkr_image_sharing {
+   VKR_IMAGE_PRIVATE = 0,
+   /* linear tiling, lives in the pool, so the guest can mmap it */
+   VKR_IMAGE_SHARED_LINEAR,
+   /* optimal tiling, shared as OPAQUE_WIN32 */
+   VKR_IMAGE_SHARED_OPTIMAL,
+};
+
+/* What vkr_image_fix_create_info took out of a VkImageCreateInfo. */
+struct vkr_image_shim {
+   enum vkr_image_sharing sharing;
+   /* DRM_FORMAT_MOD_INVALID if the guest did not use modifier tiling */
+   uint64_t modifier;
+   const VkSubresourceLayout *explicit_layout;
+};
+
 struct vkr_image {
    struct vkr_object base;
 
-#ifdef _WIN32
-   /* Set when the image was created through the VK_EXT_image_drm_format_modifier
-    * shim: the guest asked for tiling=DRM_FORMAT_MODIFIER_EXT with a
-    * modifier pNext chain; the shim rewrote that to tiling=LINEAR before
-    * forwarding to the host ICD. Used later to translate aspect-mask
-    * values in vkGetImageSubresourceLayout(2) — the guest queries
-    * VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT (valid only for MODIFIER
-    * tiling), but on the host we need VK_IMAGE_ASPECT_COLOR_BIT (the
-    * aspect valid for LINEAR). */
-   bool dma_buf_shim_linear;
-#endif
+   enum vkr_image_sharing sharing;
+   uint64_t modifier;
+   uint32_t height;
 };
 VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
 
@@ -41,6 +52,12 @@ struct vkr_sampler_ycbcr_conversion {
 VKR_DEFINE_OBJECT_CAST(sampler_ycbcr_conversion,
                        VK_OBJECT_TYPE_SAMPLER_YCBCR_CONVERSION,
                        VkSamplerYcbcrConversion)
+
+/* Translates modifiers and dma-buf handle types to what the Windows driver knows. */
+bool
+vkr_image_fix_create_info(const struct vkr_physical_device *physical_dev,
+                          const VkImageCreateInfo *create_info,
+                          struct vkr_image_shim *out);
 
 void
 vkr_context_init_image_dispatch(struct vkr_context *ctx);

@@ -11,95 +11,6 @@
 #include "vkr_device.h"
 #include "vkr_instance.h"
 
-/*
- * DRM format modifier constants (from <drm/drm_fourcc.h>).
- * Duplicated here to avoid a drm/fourcc.h include, since the Windows
- * host doesn't ship DRM headers but still needs to respond with these
- * values when synthesizing VK_EXT_image_drm_format_modifier.
- */
-#ifndef DRM_FORMAT_MOD_LINEAR
-#define DRM_FORMAT_MOD_LINEAR 0ULL
-#endif
-#ifndef DRM_FORMAT_MOD_INVALID
-#define DRM_FORMAT_MOD_INVALID ((1ULL << 56) - 1)
-#endif
-
-#ifdef HAVE_LINUX_UDMABUF_H
-#include <fcntl.h>
-
-static int udmabuf_dev_fd = -1;
-
-static void
-vkr_udmabuf_init_once(void)
-{
-   udmabuf_dev_fd = open("/dev/udmabuf", O_RDWR);
-   if (udmabuf_dev_fd < 0) {
-      vkr_log("failed to open udmabuf device: %s", strerror(errno));
-   }
-}
-
-static inline int
-vkr_physical_device_get_udmabuf_dev_fd(void)
-{
-   static once_flag udmabuf_once_flag = ONCE_FLAG_INIT;
-   call_once(&udmabuf_once_flag, vkr_udmabuf_init_once);
-   return udmabuf_dev_fd;
-}
-
-#else /* HAVE_LINUX_UDMABUF_H */
-
-static inline int
-vkr_physical_device_get_udmabuf_dev_fd(void)
-{
-   return -1;
-}
-
-#endif /* HAVE_LINUX_UDMABUF_H */
-
-#ifdef ENABLE_GBM_ALLOCATION
-#include <gbm.h>
-#ifdef MINIGBM
-#include <minigbm/minigbm_helpers.h>
-#else
-#include "../vrend/vrend_winsys_gbm.h"
-#endif /* MINIGBM */
-
-static struct gbm_device *vkr_gbm_dev;
-
-static void
-vkr_gbm_device_init_once(void)
-{
-#ifdef MINIGBM
-   UNUSED int gbm_fd;
-   vkr_gbm_dev = minigbm_create_default_device(&gbm_fd);
-#else
-   struct virgl_gbm *gbm = virgl_gbm_init(-1);
-   vkr_gbm_dev = gbm->device;
-#endif /* MINIGBM */
-   if (!vkr_gbm_dev) {
-      vkr_log("vkr_gbm_device_init_once failed");
-      exit(-1);
-   }
-}
-
-static inline void *
-vkr_physical_device_get_gbm_device(void)
-{
-   static once_flag gbm_once_flag = ONCE_FLAG_INIT;
-   call_once(&gbm_once_flag, vkr_gbm_device_init_once);
-   return (void *)vkr_gbm_dev;
-}
-
-#else
-
-static inline void *
-vkr_physical_device_get_gbm_device(void)
-{
-   return NULL;
-}
-
-#endif /* ENABLE_GBM_ALLOCATION */
-
 void
 vkr_physical_device_destroy(struct vkr_context *ctx,
                             struct vkr_physical_device *physical_dev)
@@ -176,6 +87,14 @@ vkr_physical_device_init_id_properties(struct vkr_physical_device *physical_dev)
       .pNext = &physical_dev->id_properties
    };
    vk->GetPhysicalDeviceProperties2(handle, &props2);
+
+   /* FNV-1a over the UUIDs that decide whether opaque handles are compatible */
+   uint64_t hash = 0xcbf29ce484222325;
+   for (int i = 0; i < VK_UUID_SIZE; i++)
+      hash = (hash ^ physical_dev->id_properties.driverUUID[i]) * 0x100000001b3;
+   for (int i = 0; i < VK_UUID_SIZE; i++)
+      hash = (hash ^ physical_dev->id_properties.deviceUUID[i]) * 0x100000001b3;
+   physical_dev->private_modifier = 0xf0ull << 56 | (hash >> 16) << 8 | 1;
 }
 
 static void
@@ -186,86 +105,6 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
    VkPhysicalDevice handle = physical_dev->base.handle.physical_device;
    vk->GetPhysicalDeviceMemoryProperties(handle, &physical_dev->memory_properties);
 
-   /* XXX When a VkMemoryType has VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, we
-    * assume any VkDeviceMemory with the memory type can be made external and
-    * be exportable.  That is incorrect but is what we have to live with with
-    * the existing external memory extensions.
-    *
-    * The main reason is that the external memory extensions require us to use
-    * vkGetPhysicalDeviceExternalBufferProperties or
-    * vkGetPhysicalDeviceImageFormatProperties2 to determine if we can
-    * allocate an exportable external VkDeviceMemory.  But we normally do not
-    * have the info to make the queries during vkAllocateMemory.
-    *
-    * We only have VkMemoryAllocateInfo during vkAllocateMemory.  The only
-    * useful info in the struct is the memory type.  What we need is thus an
-    * extension that tells us that, given a memory type, if all VkDeviceMemory
-    * with the memory type is exportable.  If we had the extension, we could
-    * filter out VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT here if a memory type is
-    * not always exportable.
-    */
-
-   /* XXX is_dma_buf_fd_export_supported and is_opaque_fd_export_supported
-    * needs to be filled with a new extension which supports query fd export
-    * against the raw memory types. Currently, we workaround by checking
-    * external buffer properties before force-enabling either dma_buf or opaque
-    * fd path of device memory allocation.
-    */
-   physical_dev->is_dma_buf_fd_export_supported = false;
-   physical_dev->is_opaque_fd_export_supported = false;
-
-   VkPhysicalDeviceExternalBufferInfo info = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
-      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-   };
-   VkExternalBufferProperties props = {
-      .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
-   };
-
-   if (physical_dev->EXT_external_memory_dma_buf) {
-      info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-      vk->GetPhysicalDeviceExternalBufferProperties(handle, &info, &props);
-      physical_dev->is_dma_buf_fd_export_supported =
-          (props.externalMemoryProperties.externalMemoryFeatures &
-           VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) &&
-         (props.externalMemoryProperties.compatibleHandleTypes &
-          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
-   }
-
-   if (physical_dev->KHR_external_memory_fd || physical_dev->host_external_memory_win32) {
-#ifdef _WIN32
-      info.handleType = physical_dev->host_external_memory_win32
-                           ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
-                           : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-#else
-      info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-#endif
-      vk->GetPhysicalDeviceExternalBufferProperties(handle, &info, &props);
-      physical_dev->is_opaque_fd_export_supported =
-          (props.externalMemoryProperties.externalMemoryFeatures &
-           VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) &&
-         (props.externalMemoryProperties.compatibleHandleTypes &
-           info.handleType);
-   }
-
-   /* fallback to gbm allocation with dma-buf import */
-   if (!physical_dev->is_dma_buf_fd_export_supported &&
-       !physical_dev->is_opaque_fd_export_supported &&
-       physical_dev->EXT_external_memory_dma_buf)
-      physical_dev->gbm_device = vkr_physical_device_get_gbm_device();
-
-   physical_dev->udmabuf_dev_fd = -1;
-   if (VKR_DEBUG(UDMABUF)) {
-      if (physical_dev->EXT_external_memory_dma_buf)
-         physical_dev->udmabuf_dev_fd = vkr_physical_device_get_udmabuf_dev_fd();
-      else
-         vkr_log("missing VK_EXT_external_memory_dma_buf for udmabuf import!");
-   } else if (VKR_DEBUG(GBM)) {
-      if (physical_dev->EXT_external_memory_dma_buf)
-         physical_dev->gbm_device = vkr_physical_device_get_gbm_device();
-      else
-         vkr_log("missing VK_EXT_external_memory_dma_buf for gbm import!");
-   }
 }
 
 static bool
@@ -309,8 +148,8 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
    if (result != VK_SUCCESS)
       return;
 
-   /* 4 slots for existing Win32 external fd shims, +2 for dma-buf + modifier */
-   const uint32_t extra_guest_exts = 6;
+   /* 4 slots for existing Win32 external fd shims, +3 for dma-buf, modifier, foreign */
+   const uint32_t extra_guest_exts = 7;
    exts = calloc(count + extra_guest_exts, sizeof(*exts));
    if (!exts)
       return;
@@ -323,7 +162,6 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
 
    uint32_t advertised_count = 0;
    bool saw_host_swapchain = false;
-   bool advertised_swapchain = false;
    for (uint32_t i = 0; i < count; i++) {
       VkExtensionProperties *props = &exts[i];
 
@@ -339,6 +177,8 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
       else if (!strcmp(props->extensionName, "VK_KHR_external_semaphore_fd"))
          physical_dev->KHR_external_semaphore_fd = true;
 #ifdef _WIN32
+      else if (!strcmp(props->extensionName, "VK_EXT_external_memory_host"))
+         physical_dev->EXT_external_memory_host = true;
       else if (!strcmp(props->extensionName, "VK_KHR_external_memory_win32"))
          physical_dev->host_external_memory_win32 = true;
       else if (!strcmp(props->extensionName, "VK_KHR_external_fence_win32"))
@@ -352,8 +192,6 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
          if (props->specVersion > spec_ver)
             props->specVersion = spec_ver;
          exts[advertised_count++] = exts[i];
-         if (!strcmp(props->extensionName, "VK_KHR_swapchain"))
-            advertised_swapchain = true;
       }
    }
 
@@ -398,63 +236,33 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
       }
    }
 
-   /* Synthesize Linux dma-buf + modifier extensions on Windows when we have
-    * OPAQUE_WIN32 external memory to translate to. The host ICD has no
-    * concept of dma-buf (a Linux kernel primitive), but guest consumers
-    * (ANGLE Vulkan, Zink, Mesa EGL import) require the extensions to exist
-    * before they will take zero-copy or dma-buf interop paths. We fulfill
-    * the guest-visible contract by forcing LINEAR image tiling and mapping
-    * DMA_BUF_BIT_EXT handle types to OPAQUE_WIN32_BIT inside vkr. LINEAR is
-    * the only modifier we expose, which matches what a Windows host can
-    * honestly describe across process boundaries.
+   /* The Windows driver knows nothing about dma-buf and format modifiers, vkr translates
+    * them (see vkr_image.c and vkr_device_memory.c).
     */
-   /* Advertise VK_EXT_external_memory_dma_buf + VK_EXT_image_drm_format_modifier
-    * to the guest and translate them to OPAQUE_WIN32 + LINEAR tiling on the
-    * host Vulkan ICD.
-    *
-    * The missing piece that used to make this shim unusable — Wayland
-    * compositors spinning forever when they tried to sample a Vulkan-exported
-    * dma-buf as a GL texture — is now handled in vrend_renderer.c by
-    * glImportMemoryWin32HandleEXT (GL_EXT_memory_object_win32). That lets
-    * vrend's GL path import the Vulkan-exported NT HANDLE as a GL texture
-    * with a real linear storage view, so kwin's EGLImage → GL texture
-    * sampling produces valid pixels and the GL timer query actually
-    * completes.
-    *
-    * Opt out with WINQ_DMABUF_SHIM_OFF=1 if the current test build regresses
-    * for any workload; all the translation code stays in the binary either
-    * way, so toggling is free.
-    */
-   if (physical_dev->host_external_memory_win32 &&
-       getenv("WINQ_DMABUF_SHIM_OFF") == NULL) {
-      const bool had_dma_buf_from_host = physical_dev->EXT_external_memory_dma_buf;
-      if (!had_dma_buf_from_host &&
-          !vkr_physical_device_has_extension(exts, advertised_count,
-                                             "VK_EXT_external_memory_dma_buf")) {
-         if (!vkr_physical_device_append_extension(exts, count + extra_guest_exts,
-                                                   &advertised_count,
-                                                   "VK_EXT_external_memory_dma_buf")) {
-            free(exts);
-            return;
-         }
-      }
-      physical_dev->EXT_external_memory_dma_buf = true;
-      physical_dev->EXT_external_memory_dma_buf_synthesized = !had_dma_buf_from_host;
-
-      const bool had_modifier_from_host = vkr_physical_device_has_extension(
-         exts, advertised_count, "VK_EXT_image_drm_format_modifier");
-      if (!had_modifier_from_host) {
-         if (!vkr_physical_device_append_extension(exts, count + extra_guest_exts,
-                                                   &advertised_count,
-                                                   "VK_EXT_image_drm_format_modifier")) {
-            free(exts);
-            return;
-         }
-      }
-      physical_dev->EXT_image_drm_format_modifier_synthesized = !had_modifier_from_host;
-
-      physical_dev->dma_buf_shim_active = true;
+   if (!physical_dev->host_external_memory_win32 ||
+       !physical_dev->EXT_external_memory_host) {
+      vkr_log("the driver lacks VK_KHR_external_memory_win32 or "
+              "VK_EXT_external_memory_host, wulkan needs both");
+      physical_dev->extensions = exts;
+      return;
    }
+   static const char *const synthesized[] = {
+      "VK_EXT_external_memory_dma_buf",
+      "VK_EXT_image_drm_format_modifier",
+      "VK_EXT_queue_family_foreign",
+   };
+   bool *const flags[] = {
+      &physical_dev->EXT_external_memory_dma_buf_synthesized,
+      &physical_dev->EXT_image_drm_format_modifier_synthesized,
+      &physical_dev->EXT_queue_family_foreign_synthesized,
+   };
+   for (uint32_t i = 0; i < ARRAY_SIZE(synthesized); i++) {
+      if (vkr_physical_device_has_extension(exts, advertised_count, synthesized[i]))
+         continue;
+      *flags[i] = vkr_physical_device_append_extension(
+         exts, count + extra_guest_exts, &advertised_count, synthesized[i]);
+   }
+   physical_dev->EXT_external_memory_dma_buf = true;
 #endif
 
    if (saw_host_swapchain &&
@@ -465,7 +273,6 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
          free(exts);
          return;
       }
-      advertised_swapchain = true;
    }
 
    if (physical_dev->KHR_external_fence_fd) {
@@ -879,66 +686,67 @@ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties2(
    }
 }
 
-#ifdef _WIN32
-/*
- * Fill a VkDrmFormatModifierPropertiesListEXT / List2EXT with a single
- * LINEAR entry based on the host ICD's linearTilingFeatures for the
- * given format. LINEAR is the one layout a Windows host can honestly
- * describe to external consumers, so that's all the shim exposes.
+/* The driver was asked about the Win32 or host pointer handle type. Either way the guest
+ * can import and export the memory as dma-buf.
  */
 static void
-vkr_dma_buf_shim_fill_modifier_list(
-   const VkFormatProperties3 *fmt3,
-   const VkFormatProperties *fmt1,
-   VkFormatFeatureFlags2 features,
-   VkBaseOutStructure *chain)
+vkr_fix_external_memory_properties(VkExternalMemoryProperties *props)
 {
-   for (VkBaseOutStructure *s = chain; s; s = s->pNext) {
-      if (s->sType == VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT) {
-         VkDrmFormatModifierPropertiesListEXT *list =
-            (VkDrmFormatModifierPropertiesListEXT *)s;
-         VkFormatFeatureFlags feat =
-            fmt3 ? (VkFormatFeatureFlags)fmt3->linearTilingFeatures
-                 : (fmt1 ? fmt1->linearTilingFeatures : (VkFormatFeatureFlags)features);
-         if (!feat) {
-            list->drmFormatModifierCount = 0;
-         } else if (list->pDrmFormatModifierProperties) {
-            if (list->drmFormatModifierCount >= 1) {
-               list->pDrmFormatModifierProperties[0] = (VkDrmFormatModifierPropertiesEXT){
-                  .drmFormatModifier = DRM_FORMAT_MOD_LINEAR,
-                  .drmFormatModifierPlaneCount = 1,
-                  .drmFormatModifierTilingFeatures = feat,
-               };
-            }
-            list->drmFormatModifierCount = 1;
-         } else {
-            list->drmFormatModifierCount = 1;
-         }
-      } else if (s->sType == VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT) {
-         VkDrmFormatModifierPropertiesList2EXT *list =
-            (VkDrmFormatModifierPropertiesList2EXT *)s;
-         VkFormatFeatureFlags2 feat =
-            fmt3 ? fmt3->linearTilingFeatures
-                 : (fmt1 ? (VkFormatFeatureFlags2)fmt1->linearTilingFeatures : features);
-         if (!feat) {
-            list->drmFormatModifierCount = 0;
-         } else if (list->pDrmFormatModifierProperties) {
-            if (list->drmFormatModifierCount >= 1) {
-               list->pDrmFormatModifierProperties[0] =
-                  (VkDrmFormatModifierProperties2EXT){
-                     .drmFormatModifier = DRM_FORMAT_MOD_LINEAR,
-                     .drmFormatModifierPlaneCount = 1,
-                     .drmFormatModifierTilingFeatures = feat,
-                  };
-            }
-            list->drmFormatModifierCount = 1;
-         } else {
-            list->drmFormatModifierCount = 1;
+   props->externalMemoryFeatures |= VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+                                    VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+   props->exportFromImportedHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+   props->compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+}
+
+static bool
+vkr_is_modifier_list(const VkBaseOutStructure *s)
+{
+   return s->sType == VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT ||
+          s->sType == VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT;
+}
+
+/* Two modifiers: the private one means optimal tiling, LINEAR means linear tiling. */
+static void
+vkr_fill_modifier_list(const struct vkr_physical_device *physical_dev,
+                       VkFormat format,
+                       VkFormatFeatureFlags2 optimal,
+                       VkFormatFeatureFlags2 linear,
+                       VkBaseOutStructure *s)
+{
+   VkDrmFormatModifierProperties2EXT props[2];
+   uint32_t count = 0;
+   /* only color formats with one plane */
+   if (format <= VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) {
+      if (optimal)
+         props[count++] = (VkDrmFormatModifierProperties2EXT){
+            physical_dev->private_modifier, 1, optimal
+         };
+      if (linear)
+         props[count++] =
+            (VkDrmFormatModifierProperties2EXT){ DRM_FORMAT_MOD_LINEAR, 1, linear };
+   }
+
+   if (s->sType == VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT) {
+      VkDrmFormatModifierPropertiesList2EXT *list = (void *)s;
+      if (list->pDrmFormatModifierProperties) {
+         count = MIN2(count, list->drmFormatModifierCount);
+         memcpy(list->pDrmFormatModifierProperties, props, count * sizeof(props[0]));
+      }
+      list->drmFormatModifierCount = count;
+   } else {
+      VkDrmFormatModifierPropertiesListEXT *list = (void *)s;
+      if (list->pDrmFormatModifierProperties) {
+         count = MIN2(count, list->drmFormatModifierCount);
+         for (uint32_t i = 0; i < count; i++) {
+            list->pDrmFormatModifierProperties[i] = (VkDrmFormatModifierPropertiesEXT){
+               props[i].drmFormatModifier, 1,
+               (VkFormatFeatureFlags)props[i].drmFormatModifierTilingFeatures
+            };
          }
       }
+      list->drmFormatModifierCount = count;
    }
 }
-#endif /* _WIN32 */
 
 static void
 vkr_dispatch_vkGetPhysicalDeviceFormatProperties2(
@@ -949,48 +757,40 @@ vkr_dispatch_vkGetPhysicalDeviceFormatProperties2(
       vkr_physical_device_from_handle(args->physicalDevice);
    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
 
-#ifdef _WIN32
-   /*
-    * When the guest queries a format with VkDrmFormatModifierPropertiesList(2)EXT
-    * chained, the host ICD on Windows can't fill it (extension is synthesized).
-    * Excise the modifier list struct from the pNext chain so the host only sees
-    * nodes it understands, call the host, then reinsert the modifier list at
-    * its original position and populate it ourselves. This preserves any other
-    * output structs the guest chained on either side of the modifier list.
+   /* hide the modifier lists from the driver, but keep the order of the chain because
+    * the reply encoder depends on it
     */
-   VkBaseOutStructure *modifier_node = NULL;
-   VkBaseOutStructure *prev_of_modifier = NULL;
-   if (physical_dev->dma_buf_shim_active) {
-      VkBaseOutStructure *iter = (VkBaseOutStructure *)args->pFormatProperties;
-      while (iter->pNext) {
-         VkStructureType t = iter->pNext->sType;
-         if (t == VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT ||
-             t == VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT) {
-            modifier_node = iter->pNext;
-            prev_of_modifier = iter;
-            iter->pNext = modifier_node->pNext;
-            modifier_node->pNext = NULL;
-            break;
-         }
+   struct {
+      VkBaseOutStructure *prev, *list;
+   } removed[2];
+   uint32_t removed_count = 0;
+   VkBaseOutStructure *iter = (VkBaseOutStructure *)args->pFormatProperties;
+   while (iter->pNext) {
+      if (vkr_is_modifier_list(iter->pNext) && removed_count < ARRAY_SIZE(removed)) {
+         removed[removed_count].prev = iter;
+         removed[removed_count++].list = iter->pNext;
+         iter->pNext = iter->pNext->pNext;
+      } else {
          iter = iter->pNext;
       }
    }
-#endif
 
    vn_replace_vkGetPhysicalDeviceFormatProperties2_args_handle(args);
    vk->GetPhysicalDeviceFormatProperties2(args->physicalDevice, args->format,
                                           args->pFormatProperties);
 
-#ifdef _WIN32
-   if (modifier_node) {
-      modifier_node->pNext = prev_of_modifier->pNext;
-      prev_of_modifier->pNext = modifier_node;
-      const VkFormatProperties3 *fmt3 = vkr_find_struct(
-         args->pFormatProperties->pNext, VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
-      vkr_dma_buf_shim_fill_modifier_list(
-         fmt3, &args->pFormatProperties->formatProperties, 0, modifier_node);
+   const VkFormatProperties *props = &args->pFormatProperties->formatProperties;
+   const VkFormatProperties3 *props3 =
+      vkr_find_struct(args->pFormatProperties->pNext, VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
+   while (removed_count--) {
+      VkBaseOutStructure *list = removed[removed_count].list;
+      list->pNext = removed[removed_count].prev->pNext;
+      removed[removed_count].prev->pNext = list;
+      vkr_fill_modifier_list(
+         physical_dev, args->format,
+         props3 ? props3->optimalTilingFeatures : props->optimalTilingFeatures,
+         props3 ? props3->linearTilingFeatures : props->linearTilingFeatures, list);
    }
-#endif
 }
 
 static void
@@ -1001,101 +801,41 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
    struct vkr_physical_device *physical_dev =
       vkr_physical_device_from_handle(args->physicalDevice);
    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+   VkPhysicalDeviceImageFormatInfo2 *info =
+      (VkPhysicalDeviceImageFormatInfo2 *)args->pImageFormatInfo;
 
-#ifdef _WIN32
-   /*
-    * If the guest chains VkPhysicalDeviceImageDrmFormatModifierInfoEXT we strip
-    * it, coerce tiling=LINEAR, and forward. Any modifier other than LINEAR is
-    * rejected since that's all the Windows host can honestly back. We also
-    * remap DMA_BUF to OPAQUE_WIN32 in any chained VkPhysicalDeviceExternalImageFormatInfo.
-    */
-   VkPhysicalDeviceImageFormatInfo2 shim_info;
-   VkBaseInStructure *strip_chain = NULL;
-   VkExternalMemoryHandleTypeFlagBits saved_handle_type = 0;
-   VkPhysicalDeviceExternalImageFormatInfo *ext_info_ptr = NULL;
-   if (physical_dev->dma_buf_shim_active) {
-      /* scan for modifier info */
-      const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mod_info =
-         vkr_find_struct(args->pImageFormatInfo->pNext,
-                         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
-      if (mod_info && mod_info->drmFormatModifier != DRM_FORMAT_MOD_LINEAR) {
-         *args->pImageFormatProperties =
-            (VkImageFormatProperties2){ .sType = args->pImageFormatProperties->sType };
+   VkBaseInStructure *prev = vkr_find_prev_struct(
+      info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
+   if (prev) {
+      const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mod = (const void *)prev->pNext;
+      prev->pNext = prev->pNext->pNext;
+      if (info->format > VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
+          (mod->drmFormatModifier != DRM_FORMAT_MOD_LINEAR &&
+           mod->drmFormatModifier != physical_dev->private_modifier)) {
          args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
          return;
       }
-      if (mod_info) {
-         /* Rebuild a modified info struct on the stack. We build a shallow copy
-          * and a new pNext chain that skips the modifier info. Tiling must be
-          * LINEAR here so the host's answer corresponds to what we'll actually
-          * create in vkCreateImage (also LINEAR). Cross-process dma-buf
-          * consumers depend on pixels being in LINEAR layout; reporting
-          * OPTIMAL capabilities here and then silently creating OPTIMAL would
-          * mean compositors read a proprietary tiled layout as LINEAR and
-          * render garbage. If Intel's Windows ICD reports the combination as
-          * unsupported via this query, we honestly propagate that to the guest. */
-         shim_info = *args->pImageFormatInfo;
-         shim_info.tiling = VK_IMAGE_TILING_LINEAR;
-         /* copy + rebuild pNext excluding the modifier info */
-         VkBaseInStructure *src =
-            (VkBaseInStructure *)args->pImageFormatInfo->pNext;
-         VkBaseInStructure **dst = (VkBaseInStructure **)&shim_info.pNext;
-         shim_info.pNext = NULL;
-         while (src) {
-            if (src->sType !=
-                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT) {
-               *dst = src;
-               dst = (VkBaseInStructure **)&src->pNext;
-               VkBaseInStructure *next = (VkBaseInStructure *)src->pNext;
-               src->pNext = NULL;
-               src = next;
-            } else {
-               src = (VkBaseInStructure *)src->pNext;
-            }
-         }
-         args->pImageFormatInfo = &shim_info;
-         strip_chain = (VkBaseInStructure *)&shim_info;
-      }
-      /* remap external handle type if guest asked about dma-buf */
-      ext_info_ptr = vkr_find_struct(
-         args->pImageFormatInfo->pNext,
-         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
-      if (ext_info_ptr &&
-          ext_info_ptr->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
-         saved_handle_type = ext_info_ptr->handleType;
-         ext_info_ptr->handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-      } else {
-         ext_info_ptr = NULL;
-      }
-      (void)strip_chain;
+      info->tiling = mod->drmFormatModifier == DRM_FORMAT_MOD_LINEAR
+                        ? VK_IMAGE_TILING_LINEAR
+                        : VK_IMAGE_TILING_OPTIMAL;
    }
-#endif
+
+   VkPhysicalDeviceExternalImageFormatInfo *ext = vkr_find_struct(
+      info->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
+   if (ext && ext->handleType)
+      ext->handleType = info->tiling == VK_IMAGE_TILING_LINEAR
+                           ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
+                           : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
 
    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
    args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
       args->physicalDevice, args->pImageFormatInfo, args->pImageFormatProperties);
 
-#ifdef _WIN32
-   /* Translate the host's OPAQUE_WIN32 result back to DMA_BUF in the reply. */
-   if (ext_info_ptr) {
-      ext_info_ptr->handleType = saved_handle_type;
-      VkExternalImageFormatProperties *ext_props = vkr_find_struct(
-         args->pImageFormatProperties->pNext,
-         VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES);
-      if (ext_props) {
-         VkExternalMemoryProperties *emp = &ext_props->externalMemoryProperties;
-         /* Force non-exportable for dma-buf on Windows; see the rationale
-          * in vkr_dispatch_vkGetPhysicalDeviceExternalBufferProperties. */
-         emp->externalMemoryFeatures &= ~VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
-         emp->exportFromImportedHandleTypes = 0;
-         if (emp->compatibleHandleTypes &
-             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT) {
-            emp->compatibleHandleTypes =
-               VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-         }
-      }
-   }
-#endif
+   VkExternalImageFormatProperties *ext_props =
+      vkr_find_struct(args->pImageFormatProperties->pNext,
+                      VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES);
+   if (args->ret == VK_SUCCESS && ext && ext->handleType && ext_props)
+      vkr_fix_external_memory_properties(&ext_props->externalMemoryProperties);
 }
 
 static void
@@ -1121,65 +861,13 @@ vkr_dispatch_vkGetPhysicalDeviceExternalBufferProperties(
       vkr_physical_device_from_handle(args->physicalDevice);
    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
 
-#ifdef _WIN32
-   /* Report DMA_BUF as importable-only, never exportable.
-    *
-    * Rationale: on Linux hosts, a Vulkan-exported DMA_BUF fd refers to the
-    * same kernel DRM BO that the GL stack can import and sample. On Windows
-    * the Vulkan ICD allocates proprietary D3D-backed memory whose layout
-    * virglrenderer's GL path cannot sample; if we advertise dma-buf export,
-    * Mesa's Vulkan WSI Wayland path uses it for swapchain present, the
-    * compositor imports the buffer as an EGLImage, GL sampling never
-    * completes, and kwin spins forever in GLRenderTimeQuery::query()
-    * (observed via gdb on a stuck kwin_wayland: drmIoctl
-    * DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST at 5000+/sec).
-    *
-    * Reporting IMPORTABLE without EXPORTABLE keeps the extension useful
-    * for VA-API / camera / capture dma-buf imports (the Chromium
-    * VaapiVideoDecoder path) while forcing Mesa WSI to fall back to wl_shm
-    * for swapchains — which is exactly the pre-shim behaviour that works.
-    * A future virglrenderer with proper Vulkan↔GL host memory sharing
-    * (WGL_NV_DX_interop2 or VK_EXT_external_memory_host) can flip this
-    * back to exportable.
-    */
-   if (physical_dev->dma_buf_shim_active &&
-       args->pExternalBufferInfo->handleType ==
-          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
-      const VkPhysicalDeviceExternalBufferInfo host_info = {
-         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
-         .pNext = args->pExternalBufferInfo->pNext,
-         .flags = args->pExternalBufferInfo->flags,
-         .usage = args->pExternalBufferInfo->usage,
-         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
-      };
-      VkExternalBufferProperties host_props = {
-         .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
-      };
-
-      vn_replace_vkGetPhysicalDeviceExternalBufferProperties_args_handle(args);
-      vk->GetPhysicalDeviceExternalBufferProperties(args->physicalDevice, &host_info,
-                                                    &host_props);
-
-      *args->pExternalBufferProperties = host_props;
-      VkExternalMemoryProperties *emp =
-         &args->pExternalBufferProperties->externalMemoryProperties;
-      /* Clear EXPORTABLE_BIT — Vulkan-backed memory can't be sampled by the
-       * host GL compositor on Windows, so callers MUST NOT expect export. */
-      emp->externalMemoryFeatures &= ~VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
-      emp->exportFromImportedHandleTypes = 0;
-      if (emp->compatibleHandleTypes &
-          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT) {
-         emp->compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-      } else {
-         emp->compatibleHandleTypes = 0;
-      }
-      return;
-   }
-#endif
-
+   ((VkPhysicalDeviceExternalBufferInfo *)args->pExternalBufferInfo)->handleType =
+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
    vn_replace_vkGetPhysicalDeviceExternalBufferProperties_args_handle(args);
    vk->GetPhysicalDeviceExternalBufferProperties(
       args->physicalDevice, args->pExternalBufferInfo, args->pExternalBufferProperties);
+   vkr_fix_external_memory_properties(
+      &args->pExternalBufferProperties->externalMemoryProperties);
 }
 
 static void

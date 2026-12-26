@@ -26,9 +26,6 @@ struct vkr_device;
  * Win32 function pointers (GetMemoryWin32HandleKHR etc.) are loaded.
  *
  * Replaces these proc table entries with wrappers:
- *   - CreateBuffer      (adds VkExternalMemoryBufferCreateInfo)
- *   - CreateImage       (adds VkExternalMemoryImageCreateInfo)
- *   - GetMemoryFdKHR    (translates to GetMemoryWin32HandleKHR)
  *   - GetFenceFdKHR     (translates to GetFenceWin32HandleKHR)
  *   - GetSemaphoreFdKHR (translates to GetSemaphoreWin32HandleKHR)
  *   - ImportFenceFdKHR  (translates to ImportFenceWin32HandleKHR)

@@ -48,6 +48,9 @@ vkr_device_map_guest_ext_to_host(const struct vkr_physical_device *physical_dev,
    if (!strcmp(name, "VK_EXT_external_memory_dma_buf") &&
        physical_dev->EXT_external_memory_dma_buf_synthesized)
       return NULL;
+   if (!strcmp(name, "VK_EXT_queue_family_foreign") &&
+       physical_dev->EXT_queue_family_foreign_synthesized)
+      return NULL;
    if (!strcmp(name, "VK_EXT_image_drm_format_modifier") &&
        physical_dev->EXT_image_drm_format_modifier_synthesized)
       return NULL;
@@ -127,6 +130,10 @@ vkr_device_init_proc_table(struct vkr_device *dev,
          (PFN_vkGetMemoryWin32HandlePropertiesKHR)vk->GetDeviceProcAddr(
             dev->base.handle.device, "vkGetMemoryWin32HandlePropertiesKHR");
    }
+
+   dev->GetMemoryHostPointerPropertiesEXT =
+      (PFN_vkGetMemoryHostPointerPropertiesEXT)vk->GetDeviceProcAddr(
+         dev->base.handle.device, "vkGetMemoryHostPointerPropertiesEXT");
 
    if (dev->physical_device->host_external_fence_win32) {
       dev->GetFenceWin32HandleKHR =
@@ -367,7 +374,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
    /* append extensions for our own use */
    const char **exts = NULL;
    uint32_t guest_ext_count = args->pCreateInfo->enabledExtensionCount;
-   uint32_t ext_count = guest_ext_count + 6;
+   uint32_t ext_count = guest_ext_count + 7;
    exts = malloc(sizeof(*exts) * ext_count);
    if (!exts) {
       args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -383,6 +390,9 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
       if (!vkr_device_has_extension(exts, host_ext_count, host_name))
          exts[host_ext_count++] = host_name;
    }
+
+   if (!vkr_device_has_extension(exts, host_ext_count, "VK_EXT_external_memory_host"))
+      exts[host_ext_count++] = "VK_EXT_external_memory_host";
 
    if (physical_dev->host_external_memory_win32) {
       if (!vkr_device_has_extension(exts, host_ext_count, "VK_KHR_external_memory_win32"))
@@ -495,9 +505,8 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
                               args->pCreateInfo->ppEnabledExtensionNames,
                               args->pCreateInfo->enabledExtensionCount);
 
-#ifdef _WIN32
+   mtx_init(&dev->deferred_destroy_mutex, mtx_plain);
    vkr_win32_device_install_shim(dev);
-#endif
 
    free(exts);
 
@@ -615,9 +624,6 @@ vkr_device_object_destroy(struct vkr_context *ctx,
 
    /* always cleanup vkr allocs */
    switch (obj->type) {
-   case VK_OBJECT_TYPE_DEVICE_MEMORY:
-      vkr_device_memory_release((struct vkr_device_memory *)obj);
-      break;
    case VK_OBJECT_TYPE_DESCRIPTOR_POOL:
       /* Destroying VkDescriptorPool frees all VkDescriptorSet allocated inside. */
       vkr_descriptor_pool_release(ctx, (struct vkr_descriptor_pool *)obj);
@@ -630,7 +636,11 @@ vkr_device_object_destroy(struct vkr_context *ctx,
       break;
    };
 
+   struct wk_block *block = obj->type == VK_OBJECT_TYPE_DEVICE_MEMORY
+                               ? ((struct vkr_device_memory *)obj)->block
+                               : NULL;
    vkr_device_remove_object(ctx, dev, obj);
+   wk_block_unref(block);
 }
 
 void
@@ -669,6 +679,7 @@ vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy
     */
    if (ctx->on_worker_thread)
       vkr_win32_flush_deferred_destroys(dev);
+   mtx_destroy(&dev->deferred_destroy_mutex);
 #endif
 
    mtx_destroy(&dev->object_mutex);

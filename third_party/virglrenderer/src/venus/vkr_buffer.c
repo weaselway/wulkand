@@ -8,57 +8,24 @@
 #include "vkr_buffer_gen.h"
 #include "vkr_physical_device.h"
 
-static VkExternalMemoryHandleTypeFlags
-vkr_buffer_get_host_external_handle_types(struct vkr_device *dev)
+/* External buffers live in the pool so that the guest can mmap the dma-buf. */
+static bool
+vkr_buffer_fix_create_info(const VkBufferCreateInfo *info)
 {
-#ifdef _WIN32
-   if (dev->physical_device->host_external_memory_win32)
-      return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-#endif
-   if (dev->physical_device->KHR_external_memory_fd)
-      return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-
-   return 0;
+   VkExternalMemoryBufferCreateInfo *ext = vkr_find_struct(
+      info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+   if (!ext || !ext->handleTypes)
+      return false;
+   ext->handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+   return true;
 }
 
 static void
-vkr_buffer_prepare_external_create_info(struct vkr_device *dev,
-                                        const VkBufferCreateInfo **in_out_create_info,
-                                        VkBufferCreateInfo *create_info_storage,
-                                        VkExternalMemoryBufferCreateInfo *external_info_storage)
+vkr_buffer_fix_memory_types(struct vkr_device *dev, bool external, uint32_t *type_bits)
 {
-   const VkExternalMemoryHandleTypeFlags host_handle_types =
-      vkr_buffer_get_host_external_handle_types(dev);
-   if (!host_handle_types)
-      return;
-
-   VkBufferCreateInfo *create_info = create_info_storage;
-   *create_info = **in_out_create_info;
-
-   for (VkBaseOutStructure *iter = (VkBaseOutStructure *)create_info->pNext; iter;
-        iter = iter->pNext) {
-      if (iter->sType != VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO)
-         continue;
-
-      VkExternalMemoryBufferCreateInfo *external_info =
-         (VkExternalMemoryBufferCreateInfo *)iter;
-#ifdef _WIN32
-      if (external_info->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) {
-         external_info->handleTypes &= ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-         external_info->handleTypes |= host_handle_types;
-      }
-#endif
-      *in_out_create_info = create_info;
-      return;
-   }
-
-   *external_info_storage = (VkExternalMemoryBufferCreateInfo){
-      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
-      .pNext = (void *)create_info->pNext,
-      .handleTypes = host_handle_types,
-   };
-   create_info->pNext = (void *)external_info_storage;
-   *in_out_create_info = create_info;
+   const uint32_t visible = vkr_physical_device_host_visible_types(dev->physical_device);
+   if (external && (*type_bits & visible))
+      *type_bits &= visible;
 }
 
 static void
@@ -90,16 +57,10 @@ vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context *dispatch,
     * vkr_physical_device_init_memory_properties as well.
     */
 
-   struct vkr_device *dev = vkr_device_from_handle(args->device);
-   VkBufferCreateInfo create_info_storage;
-   VkExternalMemoryBufferCreateInfo external_info_storage;
-   const VkBufferCreateInfo *create_info = args->pCreateInfo;
-
-   vkr_buffer_prepare_external_create_info(dev, &create_info, &create_info_storage,
-                                           &external_info_storage);
-   ((struct vn_command_vkCreateBuffer *)args)->pCreateInfo = create_info;
-
-   vkr_buffer_create_and_add(dispatch->data, args);
+   const bool external = vkr_buffer_fix_create_info(args->pCreateInfo);
+   struct vkr_buffer *buf = vkr_buffer_create_and_add(dispatch->data, args);
+   if (buf)
+      buf->external = external;
 }
 
 static void
@@ -117,8 +78,10 @@ vkr_dispatch_vkGetBufferMemoryRequirements(
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
 
+   const bool external = vkr_buffer_from_handle(args->buffer)->external;
    vn_replace_vkGetBufferMemoryRequirements_args_handle(args);
    vk->GetBufferMemoryRequirements(args->device, args->buffer, args->pMemoryRequirements);
+   vkr_buffer_fix_memory_types(dev, external, &args->pMemoryRequirements->memoryTypeBits);
 }
 
 static void
@@ -129,8 +92,11 @@ vkr_dispatch_vkGetBufferMemoryRequirements2(
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
 
+   const bool external = vkr_buffer_from_handle(args->pInfo->buffer)->external;
    vn_replace_vkGetBufferMemoryRequirements2_args_handle(args);
    vk->GetBufferMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
+   vkr_buffer_fix_memory_types(
+      dev, external, &args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
 }
 
 static void
@@ -201,9 +167,12 @@ vkr_dispatch_vkGetDeviceBufferMemoryRequirements(
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
 
+   const bool external = vkr_buffer_fix_create_info(args->pInfo->pCreateInfo);
    vn_replace_vkGetDeviceBufferMemoryRequirements_args_handle(args);
    vk->GetDeviceBufferMemoryRequirements(args->device, args->pInfo,
                                          args->pMemoryRequirements);
+   vkr_buffer_fix_memory_types(
+      dev, external, &args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
 }
 
 void

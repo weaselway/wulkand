@@ -43,6 +43,7 @@ struct vkr_device {
 #ifdef _WIN32
    PFN_vkGetMemoryWin32HandleKHR GetMemoryWin32HandleKHR;
    PFN_vkGetMemoryWin32HandlePropertiesKHR GetMemoryWin32HandlePropertiesKHR;
+   PFN_vkGetMemoryHostPointerPropertiesEXT GetMemoryHostPointerPropertiesEXT;
    PFN_vkGetFenceWin32HandleKHR GetFenceWin32HandleKHR;
    PFN_vkImportFenceWin32HandleKHR ImportFenceWin32HandleKHR;
    PFN_vkGetSemaphoreWin32HandleKHR GetSemaphoreWin32HandleKHR;
@@ -52,6 +53,7 @@ struct vkr_device {
    struct vkr_win32_deferred_handle *deferred_destroys;
    uint32_t deferred_destroy_count;
    uint32_t deferred_destroy_capacity;
+   mtx_t deferred_destroy_mutex;
 #endif
 
    struct list_head queues;

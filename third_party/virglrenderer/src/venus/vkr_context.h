@@ -14,6 +14,7 @@
 #include "virgl_resource.h"
 
 #include "vkr_cs.h"
+#include "wk_pool.h"
 
 /*
  * When vkr_context_create_resource or vkr_context_import_resource is called, a
@@ -25,11 +26,17 @@ struct vkr_resource {
    enum virgl_resource_fd_type fd_type;
 
    union {
-      /* valid when fd_type is dma_buf or opaque */
+      /* valid when fd_type is opaque: a wrapped Win32 handle */
       int fd;
-      /* valid when fd_type is shm */
+      /* valid when fd_type is shm: points into block */
       uint8_t *data;
    } u;
+
+   /* memory in the pool, set when fd_type is shm */
+   struct wk_block *block;
+
+   /* valid when fd_type is opaque */
+   struct virgl_resource_vulkan_info vulkan_info;
 
    size_t size;
 };
@@ -137,8 +144,7 @@ vkr_context_create_resource(struct vkr_context *ctx,
 bool
 vkr_context_import_resource(struct vkr_context *ctx,
                             uint32_t res_id,
-                            enum virgl_resource_fd_type fd_type,
-                            int fd,
+                            const struct virgl_context_blob *blob,
                             uint64_t size);
 
 void

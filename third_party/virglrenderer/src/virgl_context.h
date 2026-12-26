@@ -49,6 +49,9 @@ struct virgl_context_blob {
    uint32_t map_info;
 
    struct virgl_resource_vulkan_info vulkan_info;
+
+   /* for VIRGL_RESOURCE_FD_SHM: memory in the pool, one reference (u.fd is -1) */
+   struct wk_block *block;
 };
 
 struct virgl_context;

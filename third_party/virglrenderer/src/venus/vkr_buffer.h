@@ -10,6 +10,8 @@
 
 struct vkr_buffer {
    struct vkr_object base;
+
+   bool external;
 };
 VKR_DEFINE_OBJECT_CAST(buffer, VK_OBJECT_TYPE_BUFFER, VkBuffer)
 

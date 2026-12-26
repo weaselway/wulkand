@@ -24,7 +24,8 @@
  * real (original) proc table entries.  We maintain a small table of
  * active devices for this purpose.
  */
-#define VKR_WIN32_MAX_DEVICES 8
+/* shortcut: linear lookup in a fixed table, use a hash table for more devices */
+#define VKR_WIN32_MAX_DEVICES 256
 
 struct vkr_win32_device_entry {
    VkDevice handle;
@@ -36,97 +37,18 @@ struct vkr_win32_device_entry {
    struct vn_device_proc_table saved_proc_table;
 };
 
-static struct vkr_win32_device_entry vkr_win32_devices[VKR_WIN32_MAX_DEVICES];
-static int vkr_win32_device_count;
+/* Entries are never moved, so a found entry stays valid while its device exists. */
+static struct vkr_win32_device_entry *_Atomic vkr_win32_devices[VKR_WIN32_MAX_DEVICES];
 
 static struct vkr_win32_device_entry *
 vkr_win32_lookup_device(VkDevice device)
 {
-   for (int i = 0; i < vkr_win32_device_count; i++) {
-      if (vkr_win32_devices[i].handle == device)
-         return &vkr_win32_devices[i];
+   for (int i = 0; i < VKR_WIN32_MAX_DEVICES; i++) {
+      struct vkr_win32_device_entry *entry = vkr_win32_devices[i];
+      if (entry && entry->handle == device)
+         return entry;
    }
    return NULL;
-}
-
-/*
- * Determine the host external memory handle type for a device.
- */
-static VkExternalMemoryHandleTypeFlags
-vkr_win32_get_host_handle_type(struct vkr_device *dev)
-{
-   if (dev->physical_device->host_external_memory_win32)
-      return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-   return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* pNext chain helpers                                                 */
-/* ------------------------------------------------------------------ */
-
-/*
- * Walk a pNext chain and remap OPAQUE_FD handle types to the host
- * equivalent (OPAQUE_WIN32).  This is needed because the guest Venus
- * driver speaks in fd terms but the Windows host driver uses Win32.
- */
-static void
-vkr_win32_remap_external_handle_types_in_chain(const void *pNext)
-{
-   for (VkBaseOutStructure *iter = (VkBaseOutStructure *)pNext; iter;
-        iter = iter->pNext) {
-      switch (iter->sType) {
-      case VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO: {
-         VkExternalMemoryBufferCreateInfo *info =
-            (VkExternalMemoryBufferCreateInfo *)iter;
-         if (info->handleTypes & (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
-                                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
-            info->handleTypes &= ~(VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
-                                   VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
-            info->handleTypes |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-         }
-         break;
-      }
-      case VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: {
-         VkExternalMemoryImageCreateInfo *info =
-            (VkExternalMemoryImageCreateInfo *)iter;
-         if (info->handleTypes & (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
-                                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
-            info->handleTypes &= ~(VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
-                                   VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
-            info->handleTypes |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-         }
-         break;
-      }
-      case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO: {
-         VkExportMemoryAllocateInfo *info = (VkExportMemoryAllocateInfo *)iter;
-         if (info->handleTypes & (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
-                                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
-            info->handleTypes &= ~(VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
-                                   VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
-            info->handleTypes |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-         }
-         break;
-      }
-      case VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO: {
-         VkExportFenceCreateInfo *info = (VkExportFenceCreateInfo *)iter;
-         if (info->handleTypes & VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT) {
-            info->handleTypes &= ~VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT;
-            info->handleTypes |= VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-         }
-         break;
-      }
-      case VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO: {
-         VkExportSemaphoreCreateInfo *info = (VkExportSemaphoreCreateInfo *)iter;
-         if (info->handleTypes & VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT) {
-            info->handleTypes &= ~VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-            info->handleTypes |= VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-         }
-         break;
-      }
-      default:
-         break;
-      }
-   }
 }
 
 /* ------------------------------------------------------------------ */
@@ -163,165 +85,6 @@ vkr_win32_CreateDescriptorSetLayout(VkDevice device,
 
    return entry->saved_proc_table.CreateDescriptorSetLayout(
       device, pCreateInfo, pAllocator, pSetLayout);
-}
-
-/* ------------------------------------------------------------------ */
-/* CreateBuffer shim                                                   */
-/* ------------------------------------------------------------------ */
-
-static VKAPI_ATTR VkResult VKAPI_CALL
-vkr_win32_CreateBuffer(VkDevice device,
-                       const VkBufferCreateInfo *pCreateInfo,
-                       const VkAllocationCallbacks *pAllocator,
-                       VkBuffer *pBuffer)
-{
-   struct vkr_win32_device_entry *entry = vkr_win32_lookup_device(device);
-   if (!entry)
-      return VK_ERROR_DEVICE_LOST;
-
-   const VkExternalMemoryHandleTypeFlags host_type =
-      vkr_win32_get_host_handle_type(entry->dev);
-
-   /* Remap any existing external memory info in the pNext chain */
-   vkr_win32_remap_external_handle_types_in_chain(pCreateInfo->pNext);
-
-   /* If the device uses external memory and the guest didn't chain
-    * VkExternalMemoryBufferCreateInfo, add one.  This is needed because
-    * vkAllocateMemory forces HOST_VISIBLE memory to be external, but the
-    * guest doesn't know this and creates buffers without the matching info.
-    */
-   VkBufferCreateInfo local_info;
-   VkExternalMemoryBufferCreateInfo ext_info;
-   const VkBufferCreateInfo *create_info = pCreateInfo;
-
-   if (host_type) {
-      bool has_external = false;
-      for (const VkBaseInStructure *iter = (const VkBaseInStructure *)pCreateInfo->pNext;
-           iter; iter = iter->pNext) {
-         if (iter->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO) {
-            has_external = true;
-            break;
-         }
-      }
-
-      if (!has_external) {
-         local_info = *pCreateInfo;
-         ext_info = (VkExternalMemoryBufferCreateInfo){
-            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
-            .pNext = (void *)local_info.pNext,
-            .handleTypes = host_type,
-         };
-         local_info.pNext = &ext_info;
-         create_info = &local_info;
-      }
-   }
-
-   return entry->saved_proc_table.CreateBuffer(device, create_info, pAllocator, pBuffer);
-}
-
-/* ------------------------------------------------------------------ */
-/* CreateImage shim                                                    */
-/* ------------------------------------------------------------------ */
-
-static VKAPI_ATTR VkResult VKAPI_CALL
-vkr_win32_CreateImage(VkDevice device,
-                      const VkImageCreateInfo *pCreateInfo,
-                      const VkAllocationCallbacks *pAllocator,
-                      VkImage *pImage)
-{
-   struct vkr_win32_device_entry *entry = vkr_win32_lookup_device(device);
-   if (!entry)
-      return VK_ERROR_DEVICE_LOST;
-
-   const VkExternalMemoryHandleTypeFlags host_type =
-      vkr_win32_get_host_handle_type(entry->dev);
-
-   /* Remap any existing external memory info in the pNext chain */
-   vkr_win32_remap_external_handle_types_in_chain(pCreateInfo->pNext);
-
-   /*
-    * For any image that requests external memory (OPAQUE_WIN32 after remap),
-    * force VK_IMAGE_TILING_LINEAR. Intel's Windows Vulkan driver picks a D3D-
-    * oriented layout for OPAQUE_WIN32-exportable memory with TILING_OPTIMAL,
-    * and that layout's byte order does NOT match the declared VkFormat. For
-    * example, VK_FORMAT_B8G8R8A8_UNORM + OPTIMAL + OPAQUE_WIN32 ends up with
-    * bytes laid out as if the format were DXGI-R8G8B8A8, so every later
-    * consumer that takes the dma-buf at face value (kwin, XWayland, ANGLE)
-    * sees R and B swapped.
-    *
-    * Forcing LINEAR tells Intel's driver to use a plain row-major layout
-    * that respects the declared VkFormat byte order, which matches what
-    * Vulkan, GL, libva and every Wayland compositor expect from a
-    * dma-buf with modifier=LINEAR. Side effects: LINEAR is slower than
-    * OPTIMAL for GPU sampling, but swapchain images are write-rarely-read-
-    * once so the overhead is ~0 on GPUs that natively support both layouts
-    * (all modern Intel/NVIDIA/AMD).
-    *
-    * The narrower version of this coercion (only when a
-    * VkImageDrmFormatModifierListCreateInfoEXT is chained) lives in
-    * vkr_dispatch_vkCreateImage; that path strips the modifier pNext and
-    * then this broader coercion picks up every other external-memory image
-    * Mesa might create for xcb/xlib DRI3, direct presentation, etc.
-    */
-   const VkImageCreateInfo *info_in = pCreateInfo;
-   VkImageCreateInfo info_local;
-   const void *pnext = info_in->pNext;
-   const VkExternalMemoryImageCreateInfo *ext_info = NULL;
-   for (const VkBaseInStructure *iter = (const VkBaseInStructure *)pnext;
-        iter; iter = iter->pNext) {
-      if (iter->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
-         ext_info = (const VkExternalMemoryImageCreateInfo *)iter;
-         break;
-      }
-   }
-   if (ext_info && ext_info->handleTypes &&
-       info_in->tiling != VK_IMAGE_TILING_LINEAR) {
-      info_local = *info_in;
-      info_local.tiling = VK_IMAGE_TILING_LINEAR;
-      info_in = &info_local;
-   }
-
-   return entry->saved_proc_table.CreateImage(device, info_in, pAllocator, pImage);
-}
-
-/* ------------------------------------------------------------------ */
-/* GetMemoryFdKHR shim                                                 */
-/* ------------------------------------------------------------------ */
-
-static VKAPI_ATTR VkResult VKAPI_CALL
-vkr_win32_GetMemoryFdKHR(VkDevice device,
-                         const VkMemoryGetFdInfoKHR *pGetFdInfo,
-                         int *pFd)
-{
-   struct vkr_win32_device_entry *entry = vkr_win32_lookup_device(device);
-   if (!entry || !entry->dev->GetMemoryWin32HandleKHR)
-      return VK_ERROR_FEATURE_NOT_PRESENT;
-
-   VkExternalMemoryHandleTypeFlagBits win32_type =
-      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-   if (pGetFdInfo->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
-      win32_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-
-   const VkMemoryGetWin32HandleInfoKHR win32_info = {
-      .sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR,
-      .memory = pGetFdInfo->memory,
-      .handleType = win32_type,
-   };
-
-   HANDLE handle = INVALID_HANDLE_VALUE;
-   VkResult result =
-      entry->dev->GetMemoryWin32HandleKHR(device, &win32_info, &handle);
-   if (result != VK_SUCCESS)
-      return result;
-
-   int fd = os_wrap_win32_handle(handle);
-   if (fd < 0) {
-      CloseHandle(handle);
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   }
-
-   *pFd = fd;
-   return VK_SUCCESS;
 }
 
 /* ------------------------------------------------------------------ */
@@ -502,6 +265,7 @@ vkr_win32_ImportSemaphoreFdKHR(
 static void
 vkr_win32_defer_destroy(struct vkr_device *dev, VkObjectType type, uint64_t handle)
 {
+   mtx_lock(&dev->deferred_destroy_mutex);
    if (dev->deferred_destroy_count >= dev->deferred_destroy_capacity) {
       uint32_t new_cap = dev->deferred_destroy_capacity
                             ? dev->deferred_destroy_capacity * 2
@@ -510,6 +274,7 @@ vkr_win32_defer_destroy(struct vkr_device *dev, VkObjectType type, uint64_t hand
          realloc(dev->deferred_destroys, new_cap * sizeof(*new_arr));
       if (!new_arr) {
          vkr_log("win32 shim: failed to grow deferred destroy list, leaking handle");
+         mtx_unlock(&dev->deferred_destroy_mutex);
          return;
       }
       dev->deferred_destroys = new_arr;
@@ -517,6 +282,7 @@ vkr_win32_defer_destroy(struct vkr_device *dev, VkObjectType type, uint64_t hand
    }
    dev->deferred_destroys[dev->deferred_destroy_count++] =
       (struct vkr_win32_deferred_handle){ .type = type, .handle = handle };
+   mtx_unlock(&dev->deferred_destroy_mutex);
 }
 
 /*
@@ -570,14 +336,12 @@ VKR_WIN32_DEFERRED_DESTROY_SHIM(VkAccelerationStructureKHR, AccelerationStructur
 void
 vkr_win32_device_install_shim(struct vkr_device *dev)
 {
-   if (vkr_win32_device_count >= VKR_WIN32_MAX_DEVICES) {
-      vkr_log("win32 shim: too many devices, shim not installed");
+   struct vn_device_proc_table *vk = &dev->proc_table;
+   struct vkr_win32_device_entry *entry = calloc(1, sizeof(*entry));
+   if (!entry) {
+      vkr_log("win32 shim: out of memory, shim not installed");
       return;
    }
-
-   struct vn_device_proc_table *vk = &dev->proc_table;
-   struct vkr_win32_device_entry *entry =
-      &vkr_win32_devices[vkr_win32_device_count++];
 
    entry->handle = dev->base.handle.device;
    entry->dev = dev;
@@ -585,15 +349,21 @@ vkr_win32_device_install_shim(struct vkr_device *dev)
    /* Save the entire proc table so we can restore it on removal */
    entry->saved_proc_table = *vk;
 
+   int slot = 0;
+   while (slot < VKR_WIN32_MAX_DEVICES &&
+          !atomic_compare_exchange_strong(&vkr_win32_devices[slot],
+                                          &(struct vkr_win32_device_entry *){ NULL }, entry))
+      slot++;
+   if (slot == VKR_WIN32_MAX_DEVICES) {
+      vkr_log("win32 shim: too many devices, shim not installed");
+      free(entry);
+      return;
+   }
+
    /* --- External memory/sync fd→Win32 translation shims --- */
    if (dev->physical_device->host_external_memory_win32 ||
        dev->physical_device->host_external_fence_win32 ||
        dev->physical_device->host_external_semaphore_win32) {
-      vk->CreateBuffer = vkr_win32_CreateBuffer;
-      vk->CreateImage = vkr_win32_CreateImage;
-
-      if (dev->GetMemoryWin32HandleKHR)
-         vk->GetMemoryFdKHR = vkr_win32_GetMemoryFdKHR;
       if (dev->GetFenceWin32HandleKHR)
          vk->GetFenceFdKHR = vkr_win32_GetFenceFdKHR;
       if (dev->GetSemaphoreWin32HandleKHR)
@@ -642,17 +412,17 @@ vkr_win32_device_install_shim(struct vkr_device *dev)
 void
 vkr_win32_device_remove_shim(struct vkr_device *dev)
 {
-   for (int i = 0; i < vkr_win32_device_count; i++) {
-      if (vkr_win32_devices[i].dev == dev) {
-         struct vkr_win32_device_entry *entry = &vkr_win32_devices[i];
+   for (int i = 0; i < VKR_WIN32_MAX_DEVICES; i++) {
+      struct vkr_win32_device_entry *entry = vkr_win32_devices[i];
+      if (entry && entry->dev == dev) {
 
          /* Restore the entire proc table from the saved copy.
           * This undoes all shim replacements (create, destroy, export, import).
           */
          dev->proc_table = entry->saved_proc_table;
 
-         /* Remove from table by swapping with last */
-         vkr_win32_devices[i] = vkr_win32_devices[--vkr_win32_device_count];
+         vkr_win32_devices[i] = NULL;
+         free(entry);
          return;
       }
    }
