@@ -635,6 +635,18 @@ vkr_dispatch_vkGetPhysicalDeviceFeatures2(
 
    vn_replace_vkGetPhysicalDeviceFeatures2_args_handle(args);
    vk->GetPhysicalDeviceFeatures2(args->physicalDevice, args->pFeatures);
+
+#ifdef _WIN32
+   /* Intel's Windows driver ignores vkCmdSetDepthClipNegativeOneToOneEXT (seen with
+    * 32.0.101.8991, see spike/clip.c). The same flag in the pipeline works. Without
+    * this feature Zink uses the pipeline flag.
+    */
+   VkPhysicalDeviceExtendedDynamicState3FeaturesEXT *eds3 = vkr_find_struct(
+      args->pFeatures->pNext,
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT);
+   if (eds3 && physical_dev->properties.vendorID == 0x8086)
+      eds3->extendedDynamicState3DepthClipNegativeOneToOne = VK_FALSE;
+#endif
 }
 
 static void
