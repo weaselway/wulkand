@@ -1,0 +1,51 @@
+# wulkan
+
+wulkan is a proof of concept that runs Mesa's Venus (Vulkan over virtio-gpu) and Zink (OpenGL on Vulkan) in a WSL2 distro and renders with the Windows Vulkan driver. It needs no Hyper-V device and no admin rights on Windows. In the guest it needs root to load a kernel module.
+
+## How it works
+
+`host/` builds `wulkan-host.exe`, a normal Windows process that contains the Venus part of virglrenderer (`third_party/`). It connects to the VM over a Hyper-V socket (vsock on the Linux side) and executes the Vulkan commands.
+
+`kmod/` is a DRM driver that offers the virtio_gpu user space interface under the driver name `virtio_gpu`, so an unpatched Mesa uses it. It forwards commands over the socket, and implements fences and dma-buf.
+
+`guest/wulkand` creates "the pool", one file on WSLg's shared memory mount. Windows sees the same memory as a named section. All memory that the CPU can map comes from the pool, and the host imports it into Vulkan with `VK_EXT_external_memory_host`. The daemon then waits for the host and hands the connection and the pool to the kernel module. When the host goes away, it starts over.
+
+Buffers are shared between processes in two ways:
+
+- **Linear** buffers live in the pool. They can be mapped by the CPU.
+- **Tiled** buffers stay in GPU memory. The host shares them between its Vulkan devices with an opaque Win32 handle. In the guest they have a private format modifier (`0xf0...01`) that means "optimal tiling of exactly this driver". It contains a hash of the driver's UUID.
+
+## Build
+
+Both parts build in the distro. The Windows part uses mingw-w64. The module needs a built kernel tree that matches `uname -r`; `kmod/Makefile` contains the path.
+
+```sh
+make -C host -j8 all    # ../build/host/wulkan-host.exe
+make -C kmod            # wulkan.ko
+make -C guest           # wulkand
+```
+
+## Run
+
+1. In the distro, as root: `insmod kmod/wulkan.ko`, then `guest/wulkand 1024` (the pool size in MiB). Keep a WSL session open, because WSL stops an idle distro.
+2. In the interactive Windows session: `wulkan-host.exe <vm id>`, with the id that `wslinfo --vm-id` prints in the distro. A service or an SSH session cannot see the shared memory. `tools/host.sh` does this step over SSH.
+3. Set the environment for the programs:
+
+```sh
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json
+export MESA_LOADER_DRIVER_OVERRIDE=zink   # Mesa's default for virtio_gpu is virgl
+```
+
+## Tests
+
+- `make -C test` runs a two-process dma-buf test. One process draws, the other imports the buffer and a sync file and compares every byte. It covers four formats, tiled and linear.
+- `test/compositor.sh <vulkan|gles2> <name> <client>` runs headless sway with a client and takes a screenshot.
+- `spike/clip.c` shows a bug in Intel's Windows driver: it ignores `vkCmdSetDepthClipNegativeOneToOneEXT`. The host hides that feature on Intel.
+
+## Limits
+
+- Tested on an Intel Arc 140V with driver 32.0.101.8991, Mesa 26.2.4, and kernel 6.18.64.2 only.
+- Nothing is displayed on Windows. The compositor output exists in the guest only.
+- Clients do not survive a host restart. They abort, and new ones work.
+- The host keeps some small destroyed objects (image views, pipelines, samplers) until the client's device is destroyed. This is a workaround for an Intel driver bug and makes long-running clients grow.
+- The host trusts the guest. Do not use it with a VM you do not trust.
