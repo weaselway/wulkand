@@ -8,6 +8,7 @@
 #include "vkr_win32_shim.h"
 
 #include <windows.h>
+#include <immintrin.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_win32.h>
 
@@ -15,6 +16,22 @@
 
 #include "vkr_device.h"
 #include "vkr_physical_device.h"
+
+__attribute__((target("waitpkg"))) static void
+umwait(const volatile atomic_uint *addr, uint32_t value)
+{
+   _umonitor((void *)addr);
+   if (atomic_load_explicit(addr, memory_order_acquire) == value)
+      _umwait(0, __rdtsc() + 40000);
+}
+
+void
+vkr_win32_relax(const volatile atomic_uint *addr, uint32_t value)
+{
+   if (__builtin_cpu_supports("waitpkg"))
+      umwait(addr, value);
+   thrd_yield();
+}
 
 /*
  * Device map: lookup vkr_device from raw VkDevice handle.

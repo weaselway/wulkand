@@ -103,6 +103,11 @@ vkr_device_create_queues(struct vkr_context *ctx,
       }
    }
 
+#ifdef _WIN32
+   list_for_each_entry (struct vkr_queue, queue, &dev->queues, base.track_head)
+      vkr_queue_init_markers(queue);
+#endif
+
    return VK_SUCCESS;
 }
 

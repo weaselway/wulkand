@@ -18,7 +18,18 @@
 
 #ifdef _WIN32
 
+#include <stdatomic.h>
+#include <stdint.h>
+
 struct vkr_device;
+
+/*
+ * Give the CPU away until *addr changes from value, for at most 40000 TSC ticks (10 to
+ * 20us). Returns early at times, so callers must loop. Even a high-resolution timer
+ * sleeps about 500us, longer than a whole frame, so this never sleeps on one.
+ */
+void
+vkr_win32_relax(const volatile atomic_uint *addr, uint32_t value);
 
 /*
  * Install Win32 translation shims into the device proc table.

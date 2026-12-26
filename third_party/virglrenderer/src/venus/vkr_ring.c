@@ -9,7 +9,6 @@
 #include <time.h>
 #ifdef _WIN32
 #include <windows.h>
-#include <immintrin.h>
 #else
 #include <sys/resource.h>
 #endif
@@ -17,6 +16,7 @@
 #include "venus-protocol/vn_protocol_renderer_dispatches.h"
 
 #include "vkr_context.h"
+#include "vkr_win32_shim.h"
 
 static inline void *
 get_resource_pointer(const struct vkr_resource *res, size_t offset)
@@ -190,28 +190,13 @@ vkr_ring_now(void)
    return ns_per_sec * now.tv_sec + now.tv_nsec;
 }
 
-#ifdef _WIN32
-/* Sleep until the guest writes the tail, for at most 40000 TSC ticks (10 to 20us). */
-__attribute__((target("waitpkg"))) static void
-vkr_ring_umwait(const struct vkr_ring *ring)
-{
-   _umonitor((void *)ring->control.tail);
-   if (vkr_ring_load_tail(ring) == ring->buffer.cur)
-      _umwait(0, __rdtsc() + 40000);
-}
-#endif
-
 static void
 vkr_ring_relax(const struct vkr_ring *ring, uint32_t *iter)
 {
 #ifdef _WIN32
-   /* Even a high-resolution timer sleeps about 500us, longer than a whole frame, so
-    * never sleep on one. The ring thread blocks on ring->cond after ring->idle_timeout.
-    */
+   /* The ring thread blocks on ring->cond after ring->idle_timeout. */
    (void)iter;
-   if (__builtin_cpu_supports("waitpkg"))
-      vkr_ring_umwait(ring);
-   thrd_yield();
+   vkr_win32_relax(ring->control.tail, ring->buffer.cur);
 #else
    (void)ring;
    /* TODO do better */

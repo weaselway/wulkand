@@ -16,6 +16,10 @@
 #include "vkr_context.h"
 #include "vkr_physical_device.h"
 #include "vkr_queue_gen.h"
+#include "vkr_win32_shim.h"
+
+#define VKR_QUEUE_MARKER_COUNT 64
+#define VKR_QUEUE_MARKER_STRIDE 64 /* one cache line each */
 
 static struct vkr_queue *
 vkr_device_get_any_queue(struct vkr_device *dev)
@@ -71,6 +75,194 @@ vkr_queue_submit_empty(struct vkr_queue *queue,
    return result == VK_SUCCESS;
 }
 
+static void
+vkr_queue_fini_markers(struct vkr_queue *queue)
+{
+   struct vn_device_proc_table *vk = &queue->device->proc_table;
+   VkDevice dev = queue->device->base.handle.device;
+
+   for (uint32_t i = 0; queue->markers && i < VKR_QUEUE_MARKER_COUNT; i++)
+      vk->DestroyFence(dev, queue->markers[i].fence, NULL);
+   vk->DestroyCommandPool(dev, queue->marker_pool, NULL);
+   vk->DestroyBuffer(dev, queue->marker_buffer, NULL);
+   vk->FreeMemory(dev, queue->marker_memory, NULL);
+   free(queue->markers);
+   queue->markers = NULL;
+}
+
+void
+vkr_queue_init_markers(struct vkr_queue *queue)
+{
+   const struct vkr_physical_device *physical_dev = queue->device->physical_device;
+   const VkPhysicalDeviceMemoryProperties *mem_props = &physical_dev->memory_properties;
+   const VkMemoryPropertyFlags mem_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+   struct vn_device_proc_table *vk = &queue->device->proc_table;
+   VkDevice dev = queue->device->base.handle.device;
+
+   if (queue->flags || !(physical_dev->queue_family_properties[queue->family].queueFlags &
+                         VK_QUEUE_GRAPHICS_BIT))
+      return;
+
+   queue->markers = calloc(VKR_QUEUE_MARKER_COUNT, sizeof(*queue->markers));
+   if (!queue->markers)
+      return;
+
+   const VkCommandPoolCreateInfo pool_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .queueFamilyIndex = queue->family,
+   };
+   const VkBufferCreateInfo buffer_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = VKR_QUEUE_MARKER_COUNT * VKR_QUEUE_MARKER_STRIDE,
+      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+   };
+   if (vk->CreateCommandPool(dev, &pool_info, NULL, &queue->marker_pool) != VK_SUCCESS ||
+       vk->CreateBuffer(dev, &buffer_info, NULL, &queue->marker_buffer) != VK_SUCCESS)
+      goto fail;
+
+   VkMemoryRequirements reqs;
+   vk->GetBufferMemoryRequirements(dev, queue->marker_buffer, &reqs);
+   uint32_t type = 0;
+   while (type < mem_props->memoryTypeCount &&
+          (!(reqs.memoryTypeBits & (1u << type)) ||
+           (mem_props->memoryTypes[type].propertyFlags & mem_flags) != mem_flags))
+      type++;
+   if (type == mem_props->memoryTypeCount)
+      goto fail;
+
+   const VkMemoryAllocateInfo mem_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = reqs.size,
+      .memoryTypeIndex = type,
+   };
+   const VkCommandBufferAllocateInfo cmd_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = queue->marker_pool,
+      .commandBufferCount = VKR_QUEUE_MARKER_COUNT,
+   };
+   VkCommandBuffer cmds[VKR_QUEUE_MARKER_COUNT];
+   char *map;
+   if (vk->AllocateMemory(dev, &mem_info, NULL, &queue->marker_memory) != VK_SUCCESS ||
+       vk->BindBufferMemory(dev, queue->marker_buffer, queue->marker_memory, 0) !=
+          VK_SUCCESS ||
+       vk->MapMemory(dev, queue->marker_memory, 0, VK_WHOLE_SIZE, 0, (void **)&map) !=
+          VK_SUCCESS ||
+       vk->AllocateCommandBuffers(dev, &cmd_info, cmds) != VK_SUCCESS)
+      goto fail;
+
+   for (uint32_t i = 0; i < VKR_QUEUE_MARKER_COUNT; i++) {
+      struct vkr_queue_marker *marker = &queue->markers[i];
+      marker->cmd = cmds[i];
+      marker->done = (volatile atomic_uint *)(map + i * VKR_QUEUE_MARKER_STRIDE);
+
+      const VkFenceCreateInfo fence_info = {
+         .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+         .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+      };
+      const VkCommandBufferBeginInfo begin_info = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      };
+      if (vk->CreateFence(dev, &fence_info, NULL, &marker->fence) != VK_SUCCESS ||
+          vk->BeginCommandBuffer(marker->cmd, &begin_info) != VK_SUCCESS)
+         goto fail;
+
+      /* like a fence, make all writes available before the marker is written */
+      const VkMemoryBarrier before = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+      };
+      vk->CmdPipelineBarrier(marker->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &before, 0, NULL, 0, NULL);
+      vk->CmdFillBuffer(marker->cmd, queue->marker_buffer, i * VKR_QUEUE_MARKER_STRIDE,
+                        sizeof(*marker->done), 1);
+      const VkMemoryBarrier after = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+      };
+      vk->CmdPipelineBarrier(marker->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &after, 0, NULL, 0, NULL);
+      if (vk->EndCommandBuffer(marker->cmd) != VK_SUCCESS)
+         goto fail;
+   }
+   return;
+
+fail:
+   vkr_log("no fence markers, waiting for fences instead");
+   vkr_queue_fini_markers(queue);
+}
+
+/* returns an unused marker, or NULL */
+static struct vkr_queue_marker *
+vkr_queue_get_marker(struct vkr_queue *queue)
+{
+   struct vn_device_proc_table *vk = &queue->device->proc_table;
+   VkDevice dev = queue->device->base.handle.device;
+
+   if (!queue->markers)
+      return NULL;
+
+   struct vkr_queue_marker *marker = &queue->markers[queue->next_marker];
+   if (atomic_load(&marker->users) ||
+       vk->GetFenceStatus(dev, marker->fence) != VK_SUCCESS ||
+       vk->ResetFences(dev, 1, &marker->fence) != VK_SUCCESS)
+      return NULL;
+
+   queue->next_marker = (queue->next_marker + 1) % VKR_QUEUE_MARKER_COUNT;
+   atomic_store(marker->done, 0);
+   return marker;
+}
+
+/* An empty submit needs no marker of its own if it only waits for binary semaphores that
+ * earlier submits to the same queue signal.
+ */
+static void
+vkr_queue_track_wait(struct vkr_queue *queue, VkSemaphore handle)
+{
+   struct vkr_semaphore *sem = vkr_semaphore_from_handle(handle);
+   if (!sem)
+      return;
+   if (sem->signal_queue != queue)
+      queue->last_marker = NULL;
+   sem->signal_queue = NULL;
+}
+
+static void
+vkr_queue_track_signal(struct vkr_queue *queue, VkSemaphore handle)
+{
+   struct vkr_semaphore *sem = vkr_semaphore_from_handle(handle);
+   if (sem && !sem->timeline)
+      sem->signal_queue = queue;
+}
+
+static VkResult
+vkr_queue_wait_marker(struct vkr_queue *queue,
+                      struct vkr_queue_marker *marker,
+                      uint64_t timeout)
+{
+   struct vn_device_proc_table *vk = &queue->device->proc_table;
+
+#ifdef _WIN32
+   /* a blocked thread wakes up late, so only block for frames that take longer than 2ms */
+   LARGE_INTEGER freq, start, now;
+   QueryPerformanceFrequency(&freq);
+   QueryPerformanceCounter(&start);
+   do {
+      if (atomic_load_explicit(marker->done, memory_order_acquire))
+         return VK_SUCCESS;
+      vkr_win32_relax(marker->done, 0);
+      QueryPerformanceCounter(&now);
+   } while (now.QuadPart - start.QuadPart < freq.QuadPart / 500);
+#endif
+
+   return vk->WaitForFences(queue->device->base.handle.device, 1, &marker->fence, true,
+                            timeout);
+}
+
 static struct vkr_queue_sync *
 vkr_device_alloc_queue_sync(struct vkr_device *dev,
                             uint32_t fence_flags,
@@ -112,6 +304,7 @@ vkr_device_alloc_queue_sync(struct vkr_device *dev,
    }
 
    sync->device_lost = false;
+   sync->marker = NULL;
    sync->flags = fence_flags;
    sync->ring_idx = ring_idx;
    sync->fence_id = fence_id;
@@ -131,6 +324,8 @@ static inline void
 vkr_queue_sync_retire(struct vkr_queue *queue, struct vkr_queue_sync *sync)
 {
    TRACE_FUNC();
+   if (sync->marker)
+      atomic_fetch_sub(&sync->marker->users, 1);
    queue->context->retire_fence(queue->context->ctx_id, sync->ring_idx, sync->fence_id);
    vkr_device_free_queue_sync(queue->device, sync);
 }
@@ -151,7 +346,12 @@ vkr_queue_sync_submit(struct vkr_queue *queue,
       return false;
 
    mtx_lock(&queue->vk_mutex);
-   VkResult result = vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence);
+   VkResult result = VK_SUCCESS;
+   sync->marker = queue->last_marker;
+   if (sync->marker)
+      atomic_fetch_add(&sync->marker->users, 1);
+   else
+      result = vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence);
    mtx_unlock(&queue->vk_mutex);
 
    if (result == VK_ERROR_DEVICE_LOST) {
@@ -196,6 +396,7 @@ vkr_queue_destroy(struct vkr_context *ctx, struct vkr_queue *queue)
 
    list_del(&queue->base.track_head);
 
+   vkr_queue_fini_markers(queue);
    mtx_destroy(&queue->vk_mutex);
 
    if (queue->ring_idx > 0)
@@ -236,6 +437,8 @@ vkr_queue_thread(void *arg)
       VkResult result;
       if (sync->device_lost) {
          result = VK_ERROR_DEVICE_LOST;
+      } else if (sync->marker) {
+         result = vkr_queue_wait_marker(queue, sync->marker, ns_per_sec * 3);
       } else {
          result = vk->WaitForFences(dev->base.handle.device, 1, &sync->fence, true,
                                     ns_per_sec * 3);
@@ -433,11 +636,35 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
    struct vn_device_proc_table *vk = &queue->device->proc_table;
 
+   mtx_lock(&queue->vk_mutex);
+   for (uint32_t i = 0; i < args->submitCount; i++) {
+      const VkSubmitInfo *submit = &args->pSubmits[i];
+      if (submit->commandBufferCount)
+         queue->last_marker = NULL;
+      for (uint32_t j = 0; j < submit->waitSemaphoreCount; j++)
+         vkr_queue_track_wait(queue, submit->pWaitSemaphores[j]);
+      for (uint32_t j = 0; j < submit->signalSemaphoreCount; j++)
+         vkr_queue_track_signal(queue, submit->pSignalSemaphores[j]);
+   }
+
    vn_replace_vkQueueSubmit_args_handle(args);
 
-   mtx_lock(&queue->vk_mutex);
-   args->ret =
-      vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
+   VkSubmitInfo *last =
+      args->submitCount ? (VkSubmitInfo *)&args->pSubmits[args->submitCount - 1] : NULL;
+   struct vkr_queue_marker *marker = NULL;
+   VkCommandBuffer cmds[8];
+   if (last && !last->pNext && !args->fence && last->commandBufferCount &&
+       last->commandBufferCount < ARRAY_SIZE(cmds))
+      marker = vkr_queue_get_marker(queue);
+   if (marker) {
+      memcpy(cmds, last->pCommandBuffers, last->commandBufferCount * sizeof(*cmds));
+      cmds[last->commandBufferCount++] = marker->cmd;
+      last->pCommandBuffers = cmds;
+   }
+   args->ret = vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits,
+                               marker ? marker->fence : args->fence);
+   if (marker && args->ret == VK_SUCCESS)
+      queue->last_marker = marker;
    mtx_unlock(&queue->vk_mutex);
 }
 
@@ -452,6 +679,7 @@ vkr_dispatch_vkQueueBindSparse(UNUSED struct vn_dispatch_context *dispatch,
    vn_replace_vkQueueBindSparse_args_handle(args);
 
    mtx_lock(&queue->vk_mutex);
+   queue->last_marker = NULL;
    args->ret =
       vk->QueueBindSparse(args->queue, args->bindInfoCount, args->pBindInfo, args->fence);
    mtx_unlock(&queue->vk_mutex);
@@ -474,9 +702,19 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
    struct vn_device_proc_table *vk = &queue->device->proc_table;
 
+   mtx_lock(&queue->vk_mutex);
+   for (uint32_t i = 0; i < args->submitCount; i++) {
+      const VkSubmitInfo2 *submit = &args->pSubmits[i];
+      if (submit->commandBufferInfoCount)
+         queue->last_marker = NULL;
+      for (uint32_t j = 0; j < submit->waitSemaphoreInfoCount; j++)
+         vkr_queue_track_wait(queue, submit->pWaitSemaphoreInfos[j].semaphore);
+      for (uint32_t j = 0; j < submit->signalSemaphoreInfoCount; j++)
+         vkr_queue_track_signal(queue, submit->pSignalSemaphoreInfos[j].semaphore);
+   }
+
    vn_replace_vkQueueSubmit2_args_handle(args);
 
-   mtx_lock(&queue->vk_mutex);
    args->ret =
       vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
    mtx_unlock(&queue->vk_mutex);
@@ -580,7 +818,11 @@ static void
 vkr_dispatch_vkCreateSemaphore(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCreateSemaphore *args)
 {
-   vkr_semaphore_create_and_add(dispatch->data, args);
+   const VkSemaphoreTypeCreateInfo *type_info = vkr_find_struct(
+      args->pCreateInfo->pNext, VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO);
+   struct vkr_semaphore *sem = vkr_semaphore_create_and_add(dispatch->data, args);
+   if (sem)
+      sem->timeline = type_info && type_info->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE;
 }
 
 static void
