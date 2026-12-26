@@ -42,6 +42,17 @@ export MESA_LOADER_DRIVER_OVERRIDE=zink   # Mesa's default for virtio_gpu is vir
 - `test/compositor.sh <vulkan|gles2> <name> <client>` runs headless sway with a client and takes a screenshot.
 - `spike/clip.c` shows a bug in Intel's Windows driver: it ignores `vkCmdSetDepthClipNegativeOneToOneEXT`. The host hides that feature on Intel.
 
+## Benchmarks
+
+Measured on 2026-12-26 at 800x600 with the default suites, both in headless sway with the gles2 renderer on the same Arc 140V. Weaselway is the NixOS distro on the same machine, with Mesa's D3D12 driver for OpenGL and Dozen for Vulkan. Its vkmark was rebuilt with `wayland-scanner`, because the nixpkgs package lacks the Wayland plugin.
+
+| Benchmark | wulkan | Weaselway |
+| --- | --- | --- |
+| glmark2-wayland 2023.01 | 1519 | 3140 |
+| vkmark 2025.01 | 1746 | 5321 |
+
+Each is one run. Three glmark2 scenes repeated on wulkan came out 5 to 16% faster. Mesa (26.2.4 and 26.2.8) and sway (1.11 and 1.12) differ between the distros.
+
 ## Limits
 
 - Tested on an Intel Arc 140V with driver 32.0.101.8991, Mesa 26.2.4, and kernel 6.18.64.2 only.
@@ -49,3 +60,4 @@ export MESA_LOADER_DRIVER_OVERRIDE=zink   # Mesa's default for virtio_gpu is vir
 - Clients do not survive a host restart. They abort, and new ones work.
 - The host keeps some small destroyed objects (image views, pipelines, samplers) until the client's device is destroyed. This is a workaround for an Intel driver bug and makes long-running clients grow.
 - The host trusts the guest. Do not use it with a VM you do not trust.
+- All WSL distros share `/dev`. A distro with systemd re-applies its udev rules when it boots and gives the device nodes its own group numbers, which locks users of other distros out of the GPU. Run `systemctl mask systemd-udev-trigger.service` in the wulkan distro.
