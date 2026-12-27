@@ -10,10 +10,13 @@ wulkan is a proof of concept that runs Mesa's Venus (Vulkan over virtio-gpu) and
 
 `guest/wulkand` creates "the pool", one file on WSLg's shared memory mount. Windows sees the same memory as a named section. All memory that the CPU can map comes from the pool, and the host imports it into Vulkan with `VK_EXT_external_memory_host`. The daemon then waits for the host and hands the connection and the pool to the kernel module. When the host goes away, it starts over.
 
-Buffers are shared between processes in two ways:
+Buffers are shared between processes in three ways:
 
 - **Linear** buffers live in the pool. They can be mapped by the CPU.
 - **Tiled** buffers stay in GPU memory. The host shares them between its Vulkan devices with an opaque Win32 handle. In the guest they have a private format modifier (`0xf0...01`) that means "optimal tiling of exactly this driver". It contains a hash of the driver's UUID.
+- **Scanout** buffers are Direct3D 12 textures with the name `Local\wulkan-<id>` on Windows and the modifier `0xf0...02` in the guest. Any program in the same Windows session can open them.
+
+The module also is a display. It contains the KMS part of dxgdrm (built from its sources), so a compositor finds a virtual screen on the same device. A program in the guest, the presenter, takes the frames over dxgdrm's interface. In weaselway that is weaselwayd, which sends the id of each frame's texture to the viewer on Windows. `test/present.c` is a minimal presenter and `test/scanout.cpp` opens the textures on Windows.
 
 ## Build
 
@@ -21,7 +24,7 @@ Both parts build in the distro. The Windows part uses mingw-w64. The module need
 
 ```sh
 make -C host -j8 all    # ../build/host/wulkan-host.exe
-make -C kmod            # wulkan.ko
+make -C kmod            # wulkan.ko, with dxgdrm's checkout next to this one
 make -C guest           # wulkand
 ```
 
@@ -59,7 +62,6 @@ Each is the average of two interleaved runs. Mesa (26.2.4 and 26.2.8) and sway (
 ## Limits
 
 - Tested on an Intel Arc 140V with driver 32.0.101.8991, Mesa 26.2.4, and kernel 6.18.64.2 only.
-- Nothing is displayed on Windows. The compositor output exists in the guest only.
 - Clients do not survive a host restart. They abort, and new ones work.
 - The host keeps some small destroyed objects (image views, pipelines, samplers) until the client's device is destroyed. This is a workaround for an Intel driver bug and makes long-running clients grow.
 - The host trusts the guest. Do not use it with a VM you do not trust.
