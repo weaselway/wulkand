@@ -11,8 +11,6 @@
 #include <drm/drm.h>
 #include "../proto/wulkan_display.h"
 
-#define WK(nr) ((nr) + DRM_WK_WULKAN_OFFSET)
-
 int main(int argc, char **argv)
 {
 	struct wk_get_frame frame = {};
@@ -27,7 +25,7 @@ int main(int argc, char **argv)
 			.width = atoi(argv[2]), .height = atoi(argv[3]),
 			.refresh_mhz = atoi(argv[4]),
 		};
-		if (drmIoctl(fd, WK(DRM_IOCTL_WK_SET_MODE), &mode))
+		if (drmIoctl(fd, DRM_IOCTL_WK_SET_MODE, &mode))
 			return perror("SET_MODE"), 1;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -37,14 +35,14 @@ int main(int argc, char **argv)
 		frame.output = 0;
 		frame.timeout_ms = 1000;
 		frame.flags = 0;
-		if (drmIoctl(fd, WK(DRM_IOCTL_WK_GET_FRAME), &frame)) {
+		if (drmIoctl(fd, DRM_IOCTL_WK_GET_FRAME, &frame)) {
 			if (errno != ETIME)
 				return perror("GET_FRAME"), 1;
 		} else if (frame.primary_seq != primary) {
 			struct wk_ack_frame ack = { .primary_seq = frame.primary_seq };
 
 			frames++;
-			if (drmIoctl(fd, WK(DRM_IOCTL_WK_ACK_FRAME), &ack))
+			if (drmIoctl(fd, DRM_IOCTL_WK_ACK_FRAME, &ack))
 				return perror("ACK_FRAME"), 1;
 		}
 		if (time(NULL) == last)

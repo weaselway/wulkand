@@ -1,19 +1,21 @@
 /* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 /*
- * UAPI for the dxgdrm node.
+ * The presenter's side of the virtual display.
  *
- * WK_FENCE_FROM_EVENTFD exists because of a mismatch: D3D12 completion
- * under WSL is reported through an eventfd
- * (ID3D12Fence::SetEventOnCompletion), while every
- * consumer of a fence on the Linux side wants a sync_file backed by a
- * dma_fence. An eventfd polls the same way but fails SYNC_IOC_FILE_INFO, cannot
- * be imported into a syncobj, and cannot be merged.
+ * The DRM device has WK_MAX_OUTPUTS outputs, each a CRTC with a primary and a cursor
+ * plane, an encoder and a connector, and nothing behind them. Output 0 is connected
+ * from the start; the others are disconnected until a presenter connects them with
+ * WK_SET_MODE. What the compositor commits is handed to a presenter through the ioctls
+ * below, which gets it to Windows. Each of them takes the output it is about; an output
+ * out of range is -EINVAL.
  *
- * WK_FENCE_FROM_EVENTFD closes that gap: hand it an eventfd, get back a
- * sync_file whose fence signals when the eventfd does. The fence keeps its own
- * reference on the eventfd, so closing the caller's fd does not signal it. If
- * the eventfd isn't signalled within the module's fence_timeout_ms (default
- * 10 s), the fence signals with -ETIMEDOUT.
+ * A framebuffer is one of two things: a D3D12 texture of wulkan-host.exe, of which the
+ * presenter gets the resource id, or a dumb buffer, which it reads with WK_READ_PIXELS.
+ * A cursor is always a dumb buffer.
+ *
+ * weaselwayd is the one presenter and uses the same code for dxgdrm. So the structs, the
+ * flags and the order of the ioctls have to stay the same as in dxgdrm_drm.h; what only
+ * dxgdrm uses is reserved here.
  */
 #ifndef WULKAN_DISPLAY_H
 #define WULKAN_DISPLAY_H
@@ -24,107 +26,22 @@
 #include "drm.h"
 #endif
 
-#if defined(__cplusplus)
-extern "C" {
-#endif
-
-struct wk_fence_from_eventfd {
-	/** @eventfd: eventfd to watch. Not consumed; the caller may close it
-	 * right after the call. */
-	__s32 eventfd;
-	/** @fd: out, a sync_file fd. */
-	__s32 fd;
-	/**
-	 * @flags: must be 0. Added after the first release; DRM zero-extends
-	 * shorter structs, so callers built against the 8-byte version keep
-	 * working.
-	 */
-	__u32 flags;
-	/** @pad: must be 0. */
-	__u32 pad;
-};
-
-/**
- * struct wk_dmabuf_to_shared - the shared handle behind a dma-buf
- *
- * A D3D12 shared handle imported with DRM_IOCTL_PRIME_FD_TO_HANDLE can be
- * exported again with DRM_IOCTL_PRIME_HANDLE_TO_FD. The result is a real
- * dma-buf, with a reservation object that DMA_BUF_IOCTL_IMPORT_SYNC_FILE and
- * poll() work on, but no D3D12 device can open it. This gives back an fd for
- * the shared handle inside, for OpenSharedHandle. Fails with -EINVAL for any
- * other dma-buf. Since driver version 1.1.
- */
-struct wk_dmabuf_to_shared {
-	/** @dmabuf_fd: a dma-buf exported by this device. Not consumed. */
-	__s32 dmabuf_fd;
-	/** @shared_fd: out, the shared handle. */
-	__s32 shared_fd;
-};
-
-/**
- * struct wk_claim_host_resource - take a resource Windows shared
- *
- * A Windows process can give a D3D shared resource to the VM with
- * D3DKMTDuplicateHandle. It gets back a token, a random 64-bit number, and
- * passes it to a Linux process by its own means. That process trades the
- * token for a shared handle fd here, which it opens like any other
- * (OpenSharedHandle, or an EGL dma-buf import with the d3d12 Mesa driver).
- * Each token works once and expires 10 s after the share, or earlier if
- * 32 newer shares are pending. Fails with
- * -ENOENT for an unknown or expired token, and with -ENODEV if the module
- * could not hook into dxgkrnl (see the kernel log). Since driver version
- * 1.3.
- */
-struct wk_claim_host_resource {
-	/** @token: in, as D3DKMTDuplicateHandle returned it on Windows. */
-	__u64 token;
-	/** @fd: out, the shared handle. */
-	__s32 fd;
-	/** @pad: must be 0. */
-	__u32 pad;
-};
-
-/*
- * The presenter side of the virtual display.
- *
- * dxgdrm has WK_MAX_OUTPUTS outputs, each a CRTC with a primary and a
- * cursor plane, an encoder and a connector, and nothing behind them. Output 0
- * is connected from the start; the others are disconnected until a presenter
- * connects them with WK_SET_MODE. Whatever the compositor commits is
- * handed to a userspace presenter through the ioctls below (GET_FRAME,
- * READ_PIXELS, ACK_FRAME, SET_MODE, SHIFT_VBLANK), which is what reads the
- * frame back and gets it to Windows. Each of them takes the output it is
- * about; an output out of range is -EINVAL.
- *
- * A primary framebuffer is one of two things. A d3d12 buffer is a D3D12 shared
- * handle that the compositor imported with DRM_IOCTL_PRIME_FD_TO_HANDLE (the
- * node accepts those although they are not dma-bufs); the presenter gets an fd
- * for the same shared handle and opens it on its own device. A dumb buffer is
- * plain memory and is read with WK_READ_PIXELS.
- *
- * These structs change together with weaselwayd, the one presenter; there is
- * no compatibility with older layouts.
- */
-
 #define WK_MAX_OUTPUTS		4
-#define WK_MAX_DAMAGE_RECTS		16
+#define WK_MAX_DAMAGE_RECTS	16
 
 /* In: return -EAGAIN at once if there is nothing new. */
-#define WK_GET_FRAME_NOWAIT		(1 << 0)
+#define WK_GET_FRAME_NOWAIT	(1 << 0)
 
 /* Out: the primary plane has a framebuffer. */
-#define WK_FRAME_PRIMARY		(1 << 0)
-/* It is a D3D12 shared handle, and @fd is valid. */
-#define WK_FRAME_SHARED		(1 << 1)
+#define WK_FRAME_PRIMARY	(1 << 0)
+/* 1 << 1 is reserved. */
 /* It is a dumb buffer, to be read with WK_READ_PIXELS. */
 #define WK_FRAME_DUMB		(1 << 2)
 /* Too many rects, or a new buffer layout: treat the whole frame as damaged. */
 #define WK_FRAME_DAMAGE_FULL	(1 << 3)
 /* The cursor plane has a framebuffer. */
 #define WK_FRAME_CURSOR		(1 << 4)
-/* It is a D3D12 shared handle, and @cursor_fd is valid; otherwise it is a dumb
- * buffer, to be read with WK_READ_PIXELS. */
-#define WK_FRAME_CURSOR_SHARED	(1 << 5)
+/* 1 << 5 is reserved. */
 /*
  * A compositor controls the display: it holds DRM master and has committed to
  * a primary plane since it took it. Holding master alone is not enough, since
@@ -136,8 +53,7 @@ struct wk_claim_host_resource {
  * bumps @seq of every output like a commit does.
  */
 #define WK_FRAME_OWNED		(1 << 6)
-/* The primary plane shows a resource of wulkan-host.exe, and @host_res is its
- * id. Only wulkan's driver sets this. */
+/* It is a texture of wulkan-host.exe, and @host_res is its resource id. */
 #define WK_FRAME_HOST		(1 << 7)
 
 struct wk_rect {
@@ -181,11 +97,8 @@ struct wk_get_frame {
 	__u32 format;	/* DRM_FORMAT_* */
 	__u32 pitch;
 
-	/**
-	 * @fd: out, a new fd for the shared handle if WK_FRAME_SHARED,
-	 * otherwise -1. The caller closes it.
-	 */
-	__s32 fd;
+	/** @reserved_fd: out, -1. */
+	__s32 reserved_fd;
 	/** @num_damage: out, rects in @damage, accumulated since the last call. */
 	__u32 num_damage;
 	struct wk_rect damage[WK_MAX_DAMAGE_RECTS];
@@ -206,31 +119,21 @@ struct wk_get_frame {
 	__u32 cursor_pitch;
 	/** @cursor_buffer_id: like @buffer_id, for the cursor plane. */
 	__u64 cursor_buffer_id;
-	/** @cursor_fd: like @fd, if WK_FRAME_CURSOR_SHARED. */
-	__s32 cursor_fd;
-	__u32 pad;
-
-	/**
-	 * @luid_low: the LUID of the Windows adapter the primary plane's
-	 * shared handle lives on, if WK_FRAME_SHARED and the adapter is
-	 * known (it may be gone, or dxgdrm unable to look); otherwise 0. This is
-	 * the host's own adapter LUID, the one DXGI reports on Windows, not the
-	 * one the VM sees. Since driver version 1.3.
-	 */
-	__u32 luid_low;
-	__s32 luid_high;
+	/** @reserved_cursor_fd: out, -1. */
+	__s32 reserved_cursor_fd;
+	/** @reserved: out, 0. */
+	__u32 reserved[3];
 
 	/**
 	 * @colorspace: out, the connector's "Colorspace" property for this
 	 * frame, a DRM_MODE_COLORIMETRY_* value: 0 default, 9 BT2020_RGB.
-	 * A change counts as a new frame with WK_FRAME_DAMAGE_FULL. Since
-	 * driver version 1.5.
+	 * A change counts as a new frame with WK_FRAME_DAMAGE_FULL.
 	 */
 	__u32 colorspace;
 	/**
 	 * @eotf: out, the transfer curve from the connector's
 	 * "HDR_OUTPUT_METADATA" property, as in CTA-861: 0 SDR, 2 PQ; 0
-	 * without a metadata blob. Like @colorspace. Since driver version 1.5.
+	 * without a metadata blob. Like @colorspace.
 	 */
 	__u32 eotf;
 	/** @host_res: out, valid if WK_FRAME_HOST. */
@@ -264,13 +167,12 @@ struct wk_read_pixels {
  * While a presenter is attached to an output (a file that has called
  * WK_GET_FRAME for it is open), the page flip that brought a new frame to
  * that output completes only when this is called with that frame's
- * primary_seq or a later one, or after the module's flip_timeout_ms (default
- * 100). The compositor does not start its next frame for that output before
- * that, which is how it is held to the presenter's pace.
+ * primary_seq or a later one, or after 100 ms. The compositor does not start its
+ * next frame for that output before that, which is how it is held to the
+ * presenter's pace.
  *
- * "Taken" means the readback has been issued, not that it has finished: the
- * buffer is not rendered to again before the flip after the next one, and the
- * presenter acknowledges the next one only once this readback is done.
+ * "Taken" means that the presenter no longer reads the frame before: the compositor
+ * renders to that buffer next.
  */
 struct wk_ack_frame {
 	/** @primary_seq: in, as WK_GET_FRAME returned it for @output. */
@@ -281,7 +183,7 @@ struct wk_ack_frame {
 };
 
 /* The output is connected. Without it, the other fields are ignored. */
-#define WK_MODE_CONNECTED		(1 << 0)
+#define WK_MODE_CONNECTED	(1 << 0)
 
 /**
  * struct wk_set_mode - connect, disconnect or resize an output
@@ -299,9 +201,8 @@ struct wk_set_mode {
 	__u32 height;
 	/**
 	 * @refresh_mhz: the mode's refresh rate in millihertz, 1 to 1000 Hz;
-	 * 0 for the module's refresh parameter. The compositor's frame clock
-	 * runs at this rate; frames are still held to the presenter's pace by
-	 * WK_ACK_FRAME.
+	 * 0 for 60 Hz. The compositor's frame clock runs at this rate; frames
+	 * are still held to the presenter's pace by WK_ACK_FRAME.
 	 */
 	__u32 refresh_mhz;
 	/**
@@ -318,10 +219,10 @@ struct wk_set_mode {
 	 * @edid_size: bytes at @edid: 0 for no EDID, or 128 to 512 in steps
 	 * of 128. The connector's EDID property and display info come from
 	 * it; the modes do not. Ignored when disconnecting. Different bytes
-	 * count as a change. Since driver version 1.5.
+	 * count as a change.
 	 */
 	__u32 edid_size;
-	/** @edid: user pointer to the EDID. Since driver version 1.5. */
+	/** @edid: user pointer to the EDID. */
 	__u64 edid;
 };
 
@@ -341,55 +242,27 @@ struct wk_shift_vblank {
 	/**
 	 * @period_ns: in, the time from one vblank to the next from now on,
 	 * to run at the client's monitor's real rate rather than the mode's;
-	 * within 1% of the mode's period. 0 for the mode's period. Since
-	 * driver version 1.4; before, this was padding that had to be 0.
+	 * within 1% of the mode's period. 0 for the mode's period.
 	 */
 	__u32 period_ns;
 };
-#define WK_SHIFT_VBLANK_PERIOD 1
 
-#define DRM_WK_FENCE_FROM_EVENTFD	0x00
-#define DRM_WK_GET_FRAME		0x01
-#define DRM_WK_READ_PIXELS		0x02
-#define DRM_WK_ACK_FRAME		0x03
-#define DRM_WK_SET_MODE		0x04
-#define DRM_WK_SHIFT_VBLANK		0x05
-#define DRM_WK_DMABUF_TO_SHARED	0x06
-#define DRM_WK_CLAIM_HOST_RESOURCE	0x07
+/* virtio_gpu's ioctls have the numbers below. */
+#define DRM_WK_GET_FRAME	0x21
+#define DRM_WK_READ_PIXELS	0x22
+#define DRM_WK_ACK_FRAME	0x23
+#define DRM_WK_SET_MODE		0x24
+#define DRM_WK_SHIFT_VBLANK	0x25
 
-/*
- * wulkan's driver has the presenter ioctls (GET_FRAME to SHIFT_VBLANK) too, at
- * these numbers plus this: the lower ones are virtio_gpu's there.
- */
-#define DRM_WK_WULKAN_OFFSET	0x20
-
-#define DRM_IOCTL_WK_FENCE_FROM_EVENTFD				\
-	DRM_IOWR(DRM_COMMAND_BASE + DRM_WK_FENCE_FROM_EVENTFD,	\
-		 struct wk_fence_from_eventfd)
-#define DRM_IOCTL_WK_GET_FRAME					\
-	DRM_IOWR(DRM_COMMAND_BASE + DRM_WK_GET_FRAME,		\
-		 struct wk_get_frame)
-#define DRM_IOCTL_WK_READ_PIXELS					\
-	DRM_IOWR(DRM_COMMAND_BASE + DRM_WK_READ_PIXELS,		\
-		 struct wk_read_pixels)
-#define DRM_IOCTL_WK_ACK_FRAME					\
-	DRM_IOW(DRM_COMMAND_BASE + DRM_WK_ACK_FRAME,		\
-		struct wk_ack_frame)
-#define DRM_IOCTL_WK_SET_MODE					\
-	DRM_IOW(DRM_COMMAND_BASE + DRM_WK_SET_MODE,			\
-		struct wk_set_mode)
-#define DRM_IOCTL_WK_SHIFT_VBLANK					\
-	DRM_IOW(DRM_COMMAND_BASE + DRM_WK_SHIFT_VBLANK,		\
-		struct wk_shift_vblank)
-#define DRM_IOCTL_WK_DMABUF_TO_SHARED				\
-	DRM_IOWR(DRM_COMMAND_BASE + DRM_WK_DMABUF_TO_SHARED,	\
-		 struct wk_dmabuf_to_shared)
-#define DRM_IOCTL_WK_CLAIM_HOST_RESOURCE				\
-	DRM_IOWR(DRM_COMMAND_BASE + DRM_WK_CLAIM_HOST_RESOURCE,	\
-		 struct wk_claim_host_resource)
-
-#if defined(__cplusplus)
-}
-#endif
+#define DRM_IOCTL_WK_GET_FRAME \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WK_GET_FRAME, struct wk_get_frame)
+#define DRM_IOCTL_WK_READ_PIXELS \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WK_READ_PIXELS, struct wk_read_pixels)
+#define DRM_IOCTL_WK_ACK_FRAME \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_WK_ACK_FRAME, struct wk_ack_frame)
+#define DRM_IOCTL_WK_SET_MODE \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_WK_SET_MODE, struct wk_set_mode)
+#define DRM_IOCTL_WK_SHIFT_VBLANK \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_WK_SHIFT_VBLANK, struct wk_shift_vblank)
 
 #endif /* WULKAN_DISPLAY_H */

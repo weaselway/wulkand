@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0
-#include <linux/file.h>
 #include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -17,8 +16,8 @@
  * The presenter's side.
  *
  * The presenter's ioctls are allowed on the render node, so anything that can
- * render can also read the screen, see docs/adr/0014. Closing that needs a
- * node or a capability of its own.
+ * render can also read the screen. Closing that needs a node or a capability of
+ * its own.
  */
 
 static struct wk_output *wk_get_output(struct drm_device *dev, u32 index)
@@ -29,16 +28,6 @@ static struct wk_output *wk_get_output(struct drm_device *dev, u32 index)
 }
 
 static_assert(WK_MAX_OUTPUTS <= BITS_PER_LONG);
-
-int wk_presenter_open(struct drm_device *dev, struct drm_file *file)
-{
-	struct wk_presenter *priv = kzalloc(sizeof(*priv), GFP_KERNEL);
-
-	if (!priv)
-		return -ENOMEM;
-	file->driver_priv = priv;
-	return 0;
-}
 
 void wk_stop_presenting(struct drm_device *dev, struct wk_presenter *priv)
 {
@@ -58,15 +47,8 @@ void wk_stop_presenting(struct drm_device *dev, struct wk_presenter *priv)
 	}
 }
 
-void wk_presenter_postclose(struct drm_device *dev, struct drm_file *file)
-{
-	wk_stop_presenting(dev, file->driver_priv);
-	kfree(file->driver_priv);
-	file->driver_priv = NULL;
-}
-
 int wk_get_frame_ioctl(struct drm_device *dev, void *data,
-			   struct drm_file *file)
+		       struct drm_file *file)
 {
 	struct wk_display *disp = to_wk_display(dev);
 	struct wk_presenter *priv = file->driver_priv;
@@ -76,7 +58,6 @@ int wk_get_frame_ioctl(struct drm_device *dev, void *data,
 	u64 seen = args->seq;
 	long timeout = MAX_SCHEDULE_TIMEOUT;
 	long ret;
-	int fd = -1, cursor_fd = -1;
 	u32 index;
 
 	if (!out || (args->flags & ~WK_GET_FRAME_NOWAIT) || args->pad0)
@@ -107,47 +88,23 @@ int wk_get_frame_ioctl(struct drm_device *dev, void *data,
 
 	memset(args, 0, sizeof(*args));
 	args->output = index;
-	args->fd = -1;
-	args->cursor_fd = -1;
+	args->reserved_fd = -1;
+	args->reserved_cursor_fd = -1;
 
 	mutex_lock(&disp->frame_lock);
 
-	/* Reserve the fds before the damage is consumed, so running out of
-	 * fds leaves it for the next call. */
-	if (out->primary_fb && to_wk_gem(out->primary_fb->obj[0])->shared) {
-		fd = get_unused_fd_flags(O_CLOEXEC);
-		if (fd < 0) {
-			ret = fd;
-			goto err_unlock;
-		}
-	}
-	if (out->cursor_fb && to_wk_gem(out->cursor_fb->obj[0])->shared) {
-		cursor_fd = get_unused_fd_flags(O_CLOEXEC);
-		if (cursor_fd < 0) {
-			ret = cursor_fd;
-			goto err_put_fd;
-		}
-	}
-
 	fb = out->primary_fb;
 	if (fb) {
-		struct wk_gem *gem = to_wk_gem(fb->obj[0]);
-
-		if (gem->shared) {
-			fd_install(fd, get_file(gem->shared));
-			args->fd = fd;
-			args->flags |= WK_FRAME_SHARED;
-			args->luid_low = gem->luid_low;
-			args->luid_high = gem->luid_high;
-		} else if (gem->host_res) {
-			args->flags |= WK_FRAME_HOST;
-			args->host_res = gem->host_res;
-		} else {
-			args->flags |= WK_FRAME_DUMB;
-		}
+		struct wk_bo *bo = to_wk_bo(fb->obj[0]);
 
 		args->flags |= WK_FRAME_PRIMARY;
-		args->buffer_id = gem->id;
+		if (bo->vaddr) {
+			args->flags |= WK_FRAME_DUMB;
+		} else {
+			args->flags |= WK_FRAME_HOST;
+			args->host_res = bo->res;
+		}
+		args->buffer_id = bo->res;
 		args->width = fb->width;
 		args->height = fb->height;
 		args->format = fb->format->format;
@@ -168,17 +125,8 @@ int wk_get_frame_ioctl(struct drm_device *dev, void *data,
 
 	fb = out->cursor_fb;
 	if (fb) {
-		struct wk_gem *gem = to_wk_gem(fb->obj[0]);
-
-		/* KWin renders the cursor on the GPU like any other layer. */
-		if (gem->shared) {
-			fd_install(cursor_fd, get_file(gem->shared));
-			args->cursor_fd = cursor_fd;
-			args->flags |= WK_FRAME_CURSOR_SHARED;
-		}
-
 		args->flags |= WK_FRAME_CURSOR;
-		args->cursor_buffer_id = gem->id;
+		args->cursor_buffer_id = to_wk_bo(fb->obj[0])->res;
 		args->cursor_x = out->cursor_x;
 		args->cursor_y = out->cursor_y;
 		args->cursor_hot_x = out->cursor_hot_x;
@@ -196,23 +144,16 @@ int wk_get_frame_ioctl(struct drm_device *dev, void *data,
 
 	mutex_unlock(&disp->frame_lock);
 	return 0;
-
-err_put_fd:
-	if (fd >= 0)
-		put_unused_fd(fd);
-err_unlock:
-	mutex_unlock(&disp->frame_lock);
-	return ret;
 }
 
 int wk_read_pixels_ioctl(struct drm_device *dev, void *data,
-			     struct drm_file *file)
+			 struct drm_file *file)
 {
 	struct wk_display *disp = to_wk_display(dev);
 	struct wk_read_pixels *args = data;
 	struct wk_output *out = wk_get_output(dev, args->output);
 	struct drm_framebuffer *fb;
-	struct wk_gem *gem;
+	struct wk_bo *bo;
 	u64 size;
 	int ret = 0;
 
@@ -239,13 +180,13 @@ int wk_read_pixels_ioctl(struct drm_device *dev, void *data,
 	if (!fb)
 		return ret ?: -ENOENT;
 
-	gem = to_wk_gem(fb->obj[0]);
+	bo = to_wk_bo(fb->obj[0]);
 	size = (u64)fb->pitches[0] * fb->height;
-	if (!gem->vaddr || fb->offsets[0] || size > gem->base.size) {
+	if (!bo->vaddr || fb->offsets[0] || size > bo->base.size) {
 		ret = -EINVAL;
 	} else if (size > args->size) {
 		ret = -ENOSPC;
-	} else if (copy_to_user(u64_to_user_ptr(args->data), gem->vaddr, size)) {
+	} else if (copy_to_user(u64_to_user_ptr(args->data), bo->vaddr, size)) {
 		ret = -EFAULT;
 	}
 
@@ -259,7 +200,7 @@ int wk_read_pixels_ioctl(struct drm_device *dev, void *data,
 }
 
 int wk_ack_frame_ioctl(struct drm_device *dev, void *data,
-			   struct drm_file *file)
+		       struct drm_file *file)
 {
 	struct wk_ack_frame *args = data;
 	struct wk_output *out = wk_get_output(dev, args->output);
@@ -276,7 +217,7 @@ int wk_ack_frame_ioctl(struct drm_device *dev, void *data,
 }
 
 int wk_set_mode_ioctl(struct drm_device *dev, void *data,
-			  struct drm_file *file)
+		      struct drm_file *file)
 {
 	struct wk_display *disp = to_wk_display(dev);
 	struct wk_set_mode *args = data;
@@ -295,7 +236,7 @@ int wk_set_mode_ioctl(struct drm_device *dev, void *data,
 	     (mhz && (mhz < 1000 || mhz > WK_MAX_REFRESH_MHZ))))
 		return -EINVAL;
 	if (!mhz)
-		mhz = wk_default_refresh_mhz();
+		mhz = WK_DEFAULT_REFRESH_MHZ;
 
 	if (connected && args->edid_size) {
 		const struct drm_edid *drm_edid;
@@ -356,7 +297,7 @@ int wk_set_mode_ioctl(struct drm_device *dev, void *data,
 }
 
 int wk_shift_vblank_ioctl(struct drm_device *dev, void *data,
-			      struct drm_file *file)
+			  struct drm_file *file)
 {
 	struct wk_shift_vblank *args = data;
 	struct wk_output *out = wk_get_output(dev, args->output);
@@ -374,7 +315,6 @@ int wk_shift_vblank_ioctl(struct drm_device *dev, void *data,
 	atomic64_set(&out->vblank_shift_ns, args->shift_ns);
 	return 0;
 }
-
 
 /* A presenter waits for the next commit in poll(), next to its sockets, and
  * then fetches it with WK_GET_FRAME. Everyone else gets drm_poll() as it
@@ -397,7 +337,7 @@ __poll_t wk_poll(struct file *filp, struct poll_table_struct *wait)
 		    READ_ONCE(priv->seen_seq[i]))
 			mask |= EPOLLIN | EPOLLRDNORM;
 	}
-	/* wulkan's device goes when its host does; the presenter starts over */
+	/* the device goes when its host does; the presenter starts over */
 	if (drm_dev_is_unplugged(&disp->base))
 		mask |= EPOLLERR | EPOLLHUP;
 	return mask;

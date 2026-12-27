@@ -16,7 +16,7 @@ Buffers are shared between processes in three ways:
 - **Tiled** buffers stay in GPU memory. The host shares them between its Vulkan devices with an opaque Win32 handle. In the guest they have a private format modifier (`0x70...01`) that means "optimal tiling of exactly this driver". It contains a hash of the driver's UUID.
 - **Scanout** buffers are Direct3D 12 textures with the name `Local\wulkan-<id>` on Windows and the modifier `0x70...02` in the guest. Any program in the same Windows session can open them.
 
-The module also is a display. Its display code started as a copy of dxgdrm's, so a compositor finds a virtual screen on the same device. A program in the guest, the presenter, takes the frames over dxgdrm's interface. In weaselway that is weaselwayd, which sends the id of each frame's texture to the viewer on Windows. `test/present.c` is a minimal presenter and `test/scanout.cpp` opens the textures on Windows.
+The module also is a display, so a compositor finds a virtual screen on the same device. A program in the guest, the presenter, takes the frames over the interface in `proto/wulkan_display.h`. In weaselway that is weaselwayd, which sends the id of each frame's texture to the viewer on Windows. `test/present.c` is a minimal presenter and `test/scanout.cpp` opens the textures on Windows.
 
 ## Build
 

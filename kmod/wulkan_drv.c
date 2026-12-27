@@ -7,8 +7,8 @@
  * stream. Mappable memory is part of one file on a virtiofs DAX mount ("the pool") which
  * wulkan-host.exe maps as well.
  *
- * The device is also a virtual display, with the code of dxgdrm (wulkan_kms.c). Its
- * planes show D3D12 textures that wulkan-host.exe made, so the presenter only passes a
+ * The device is also a virtual display (wulkan_kms.c). Its planes show D3D12 textures
+ * that wulkan-host.exe made, so the presenter (wulkan_presenter.c) only passes a
  * resource id on to the viewer.
  */
 #include <linux/dma-fence-chain.h>
@@ -20,19 +20,17 @@
 #include <linux/net.h>
 #include <linux/platform_device.h>
 #include <linux/poll.h>
+#include <linux/sizes.h>
 #include <linux/sync_file.h>
 #include <linux/uaccess.h>
+#include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
 #include <net/sock.h>
 
-#include <drm/drm_atomic.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
-#include <drm/drm_fourcc.h>
-#include <drm/drm_framebuffer.h>
 #include <drm/drm_gem.h>
-#include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_ioctl.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_syncobj.h>
@@ -42,12 +40,10 @@
 #include "../proto/wulkan_ioctl.h"
 #include "../proto/wulkan_proto.h"
 
-/* A D3D12 texture. The same as DRM_FORMAT_MOD_WK_SCANOUT in the host. */
-#define WK_FORMAT_MOD_SCANOUT (0x70ull << 56 | 2)
-
 #define WK_MAX_RINGS 64
 #define WK_MAX_CMD_SIZE (64 << 20)
 #define WK_MAX_SYNCOBJS 4096
+#define WK_MAX_DUMB_SIZE SZ_256M
 
 struct wk_dev {
 	struct wk_display disp;	/* the DRM device and its virtual display */
@@ -98,11 +94,6 @@ struct wk_fence {
 	struct list_head node;
 };
 
-struct wk_bo {
-	struct wk_gem gem;	/* host_res is the resource id */
-	u64 pool_offset;
-};
-
 struct wk_tx {
 	struct list_head node;
 	size_t sent;
@@ -115,7 +106,6 @@ struct wk_request {
 };
 
 #define to_wk_dev(d) container_of(d, struct wk_dev, disp.base)
-#define to_wk_bo(o) container_of(o, struct wk_bo, gem.base)
 
 /* messages */
 
@@ -532,7 +522,7 @@ static int wk_bo_open(struct drm_gem_object *obj, struct drm_file *drm_file)
 	if (!READ_ONCE(file->ctx))
 		return 0; /* a process that only passes buffers around */
 	return wk_send_res(to_wk_dev(obj->dev), WK_CTX_ATTACH, file->ctx,
-			   to_wk_bo(obj)->gem.host_res);
+			   to_wk_bo(obj)->res);
 }
 
 static void wk_bo_close(struct drm_gem_object *obj, struct drm_file *drm_file)
@@ -541,14 +531,14 @@ static void wk_bo_close(struct drm_gem_object *obj, struct drm_file *drm_file)
 
 	if (READ_ONCE(file->ctx))
 		wk_send_res(to_wk_dev(obj->dev), WK_CTX_DETACH, file->ctx,
-			    to_wk_bo(obj)->gem.host_res);
+			    to_wk_bo(obj)->res);
 }
 
 static void wk_bo_free(struct drm_gem_object *obj)
 {
 	struct drm_device *drm = obj->dev;
 
-	wk_send_res(to_wk_dev(drm), WK_RES_UNREF, 0, to_wk_bo(obj)->gem.host_res);
+	wk_send_res(to_wk_dev(drm), WK_RES_UNREF, 0, to_wk_bo(obj)->res);
 	drm_gem_object_release(obj);
 	kfree(to_wk_bo(obj));
 	drm_dev_put(drm);
@@ -563,43 +553,81 @@ static const struct drm_gem_object_funcs wk_bo_funcs = {
 	.vm_ops = &wk_vm_ops,
 };
 
-/* Returns NULL for dumb buffers too: the host does not know them. */
+static u32 wk_new_res(struct wk_dev *wk)
+{
+	u32 res;
+
+	spin_lock(&wk->lock);
+	res = ++wk->last_res;
+	spin_unlock(&wk->lock);
+	return res;
+}
+
+/* Dumb buffers are memory of the guest, which the host does not know. */
+
+static void wk_dumb_free(struct drm_gem_object *obj)
+{
+	vfree(to_wk_bo(obj)->vaddr);
+	drm_gem_object_release(obj);
+	kfree(to_wk_bo(obj));
+}
+
+static int wk_dumb_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
+{
+	return remap_vmalloc_range(vma, to_wk_bo(obj)->vaddr,
+				   vma->vm_pgoff - drm_vma_node_start(&obj->vma_node));
+}
+
+static const struct vm_operations_struct wk_dumb_vm_ops = {
+	.open = drm_gem_vm_open,
+	.close = drm_gem_vm_close,
+};
+
+static const struct drm_gem_object_funcs wk_dumb_funcs = {
+	.free = wk_dumb_free,
+	.mmap = wk_dumb_mmap,
+	.vm_ops = &wk_dumb_vm_ops,
+};
+
+static int wk_dumb_create(struct drm_file *drm_file, struct drm_device *drm,
+			  struct drm_mode_create_dumb *args)
+{
+	u64 pitch = DIV_ROUND_UP((u64)args->width * args->bpp, 8);
+	u64 size = PAGE_ALIGN(pitch * args->height);
+	struct wk_bo *bo;
+	int err;
+
+	if (!size || size > WK_MAX_DUMB_SIZE)
+		return -EINVAL;
+	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+	if (!bo)
+		return -ENOMEM;
+	bo->vaddr = vmalloc_user(size);
+	if (!bo->vaddr) {
+		kfree(bo);
+		return -ENOMEM;
+	}
+	bo->res = wk_new_res(to_wk_dev(drm));
+	bo->base.funcs = &wk_dumb_funcs;
+	drm_gem_private_object_init(drm, &bo->base, size);
+
+	args->pitch = pitch;
+	args->size = size;
+	err = drm_gem_handle_create(drm_file, &bo->base, &args->handle);
+	drm_gem_object_put(&bo->base);
+	return err;
+}
+
+/* Returns NULL for dumb buffers too. */
 static struct wk_bo *wk_bo_lookup(struct drm_file *drm_file, u32 handle)
 {
 	struct drm_gem_object *obj = drm_gem_object_lookup(drm_file, handle);
 
-	if (obj && obj->funcs != &wk_bo_funcs) {
+	if (obj && to_wk_bo(obj)->vaddr) {
 		drm_gem_object_put(obj);
 		return NULL;
 	}
 	return obj ? to_wk_bo(obj) : NULL;
-}
-
-/* display */
-
-static const u64 wk_primary_modifiers[] = {
-	WK_FORMAT_MOD_SCANOUT,
-	DRM_FORMAT_MOD_LINEAR,	/* dumb buffers */
-	DRM_FORMAT_MOD_INVALID,
-};
-
-/* The viewer can only open textures, and the presenter can only read dumb buffers. */
-static struct drm_framebuffer *wk_fb_create(struct drm_device *drm, struct drm_file *drm_file,
-					    const struct drm_format_info *info,
-					    const struct drm_mode_fb_cmd2 *cmd)
-{
-	struct wk_bo *bo = wk_bo_lookup(drm_file, cmd->handles[0]);
-
-	if (bo)
-		drm_gem_object_put(&bo->gem.base);
-	if (!!bo != (cmd->modifier[0] == WK_FORMAT_MOD_SCANOUT))
-		return ERR_PTR(-EINVAL);
-	return drm_gem_fb_create(drm, drm_file, info, cmd);
-}
-
-/* wulkan_gem.c calls this when it imports D3D12 handles, which this driver does not do. */
-void wk_shared_luid(struct file *shared, u32 *low, s32 *high)
-{
 }
 
 /* ioctls */
@@ -745,9 +773,7 @@ static int wk_ioctl_create_blob(struct drm_device *drm, void *data,
 		goto err_free;
 	}
 
-	spin_lock(&wk->lock);
-	res = ++wk->last_res;
-	spin_unlock(&wk->lock);
+	res = wk_new_res(wk);
 	create->res = res;
 	create->flags = args->blob_flags;
 	create->blob_id = args->blob_id;
@@ -780,23 +806,21 @@ static int wk_ioctl_create_blob(struct drm_device *drm, void *data,
 	if (err)
 		goto err_free;
 
-	bo->gem.host_res = res;
-	/* the ids of dumb buffers count up from 1 */
-	bo->gem.id = 1ull << 32 | res;
+	bo->res = res;
 	bo->pool_offset = req.reply.pool_offset;
-	bo->gem.base.funcs = &wk_bo_funcs;
-	drm_gem_private_object_init(drm, &bo->gem.base, PAGE_ALIGN(args->size));
+	bo->base.funcs = &wk_bo_funcs;
+	drm_gem_private_object_init(drm, &bo->base, PAGE_ALIGN(args->size));
 	/* a mapping holds the pool file instead of the DRM file, so the buffer must do this */
 	drm_dev_get(drm);
 	__module_get(THIS_MODULE);
 	if (bo->pool_offset != WK_NO_OFFSET &&
 	    (bo->pool_offset > wk->pool_size ||
-	     bo->gem.base.size > wk->pool_size - bo->pool_offset))
+	     bo->base.size > wk->pool_size - bo->pool_offset))
 		err = -EPROTO;
 	else
-		err = drm_gem_handle_create(drm_file, &bo->gem.base, &args->bo_handle);
+		err = drm_gem_handle_create(drm_file, &bo->base, &args->bo_handle);
 	args->res_handle = res;
-	drm_gem_object_put(&bo->gem.base);
+	drm_gem_object_put(&bo->base);
 	return err;
 
 err_free:
@@ -813,10 +837,10 @@ static int wk_ioctl_resource_info(struct drm_device *drm, void *data,
 
 	if (!bo)
 		return -ENOENT;
-	args->res_handle = bo->gem.host_res;
-	args->size = bo->gem.base.size;
+	args->res_handle = bo->res;
+	args->size = bo->base.size;
 	args->blob_mem = VIRTGPU_BLOB_MEM_HOST3D;
-	drm_gem_object_put(&bo->gem.base);
+	drm_gem_object_put(&bo->base);
 	return 0;
 }
 
@@ -829,10 +853,10 @@ static int wk_ioctl_map(struct drm_device *drm, void *data, struct drm_file *drm
 	if (!bo)
 		return -ENOENT;
 	if (bo->pool_offset != WK_NO_OFFSET)
-		err = drm_gem_create_mmap_offset(&bo->gem.base);
+		err = drm_gem_create_mmap_offset(&bo->base);
 	if (!err)
-		args->offset = drm_vma_node_offset_addr(&bo->gem.base.vma_node);
-	drm_gem_object_put(&bo->gem.base);
+		args->offset = drm_vma_node_offset_addr(&bo->base.vma_node);
+	drm_gem_object_put(&bo->base);
 	return err;
 }
 
@@ -1078,14 +1102,6 @@ out:
 	return err;
 }
 
-#define WK_PRESENTER_IOCTL(ioctl, function)                                    \
-	[DRM_WK_WULKAN_OFFSET + DRM_WK_##ioctl] = {                    \
-		.cmd = DRM_IOCTL_WK_##ioctl + DRM_WK_WULKAN_OFFSET,    \
-		.func = function,                                              \
-		.flags = DRM_RENDER_ALLOW,                                     \
-		.name = "WK_" #ioctl,                                      \
-	}
-
 static const struct drm_ioctl_desc wk_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(VIRTGPU_MAP, wk_ioctl_map, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(VIRTGPU_EXECBUFFER, wk_ioctl_execbuffer, DRM_RENDER_ALLOW),
@@ -1095,11 +1111,11 @@ static const struct drm_ioctl_desc wk_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(VIRTGPU_GET_CAPS, wk_ioctl_get_caps, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(VIRTGPU_RESOURCE_CREATE_BLOB, wk_ioctl_create_blob, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(VIRTGPU_CONTEXT_INIT, wk_ioctl_context_init, DRM_RENDER_ALLOW),
-	WK_PRESENTER_IOCTL(GET_FRAME, wk_get_frame_ioctl),
-	WK_PRESENTER_IOCTL(READ_PIXELS, wk_read_pixels_ioctl),
-	WK_PRESENTER_IOCTL(ACK_FRAME, wk_ack_frame_ioctl),
-	WK_PRESENTER_IOCTL(SET_MODE, wk_set_mode_ioctl),
-	WK_PRESENTER_IOCTL(SHIFT_VBLANK, wk_shift_vblank_ioctl),
+	DRM_IOCTL_DEF_DRV(WK_GET_FRAME, wk_get_frame_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(WK_READ_PIXELS, wk_read_pixels_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(WK_ACK_FRAME, wk_ack_frame_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(WK_SET_MODE, wk_set_mode_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(WK_SHIFT_VBLANK, wk_shift_vblank_ioctl, DRM_RENDER_ALLOW),
 };
 
 /* DRM device */
@@ -1187,8 +1203,6 @@ struct wk_ctl {
 	struct wk_dev *wk;
 };
 
-static struct drm_mode_config_funcs wk_mode_config_funcs;
-
 static void wk_dev_release(struct drm_device *drm, void *unused)
 {
 	struct wk_dev *wk = to_wk_dev(drm);
@@ -1255,13 +1269,9 @@ static int wk_ctl_start(struct wk_ctl *ctl, const struct wk_start *args)
 		goto err_put;
 	}
 
-	wk->disp.direct = true;
-	err = wk_display_init(&wk->disp, wk_primary_modifiers);
+	err = wk_display_init(&wk->disp);
 	if (err)
 		goto err_put;
-	wk_mode_config_funcs = *wk->disp.base.mode_config.funcs;
-	wk_mode_config_funcs.fb_create = wk_fb_create;
-	wk->disp.base.mode_config.funcs = &wk_mode_config_funcs;
 
 	err = wk_connect(wk);
 	if (err)

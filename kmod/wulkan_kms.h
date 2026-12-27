@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * What the parts of dxgdrm share. wulkan_drv.c has the overview; each other
- * file is one part: fences, GEM objects, host resources, the virtual
- * display (kms) and the presenter's ioctls.
+ * What wulkan_drv.c shares with the virtual display (wulkan_kms.c) and the ioctls of
+ * its presenter (wulkan_presenter.c). Both started as copies of dxgdrm's.
  */
 #ifndef WULKAN_KMS_H
 #define WULKAN_KMS_H
@@ -12,7 +11,6 @@
 #include <linux/poll.h>
 #include <linux/timer.h>
 #include <linux/wait.h>
-#include <linux/workqueue.h>
 
 #include <drm/drm_crtc.h>
 #include <drm/drm_device.h>
@@ -101,35 +99,24 @@ struct wk_display {
 	 * primary plane, see WK_FRAME_OWNED. Under frame_lock. */
 	bool master;
 	bool owned;
-	/* The presenter shows the compositor's buffers themselves, and
-	 * acknowledges a frame once it no longer reads the one before, see
-	 * wk_release_flip_locked(). */
-	bool direct;
 
 	struct drm_property *hotplug_mode_update;
 };
 
 #define to_wk_display(dev) container_of(dev, struct wk_display, base)
 
-/*
- * GEM objects.
- *
- * A wrapped D3D12 shared handle (@shared), a dumb buffer (@vaddr), or, in
- * wulkan's driver, a resource of wulkan-host.exe (@host_res).
- */
-struct wk_gem {
+/* A dumb buffer (@vaddr) or a resource of wulkan-host.exe. */
+struct wk_bo {
 	struct drm_gem_object base;
-	struct file *shared;
+	u32 res;	/* the resource id; dumb buffers have one of their own too */
 	void *vaddr;
-	u32 host_res;
-	/* For the presenter's import cache. */
-	u64 id;
-	/* The host adapter of @shared, from wk_shared_luid() at import. */
-	u32 luid_low;
-	s32 luid_high;
+	u64 pool_offset;
 };
 
-#define to_wk_gem(obj) container_of(obj, struct wk_gem, base)
+#define to_wk_bo(obj) container_of(obj, struct wk_bo, base)
+
+/* A D3D12 texture. The same as DRM_FORMAT_MOD_WK_SCANOUT in the host. */
+#define WK_FORMAT_MOD_SCANOUT (0x70ull << 56 | 2)
 
 /* What poll() needs to know about an open file: the outputs it has called
  * WK_GET_FRAME for, and the sequence number that call last left it with
@@ -141,58 +128,30 @@ struct wk_presenter {
 
 #define WK_MAX_DIMENSION	8192
 #define WK_MAX_REFRESH_MHZ	1000000
+#define WK_DEFAULT_REFRESH_MHZ	60000
 /* Where an output may sit in the layout: far enough for every output side by side. */
 #define WK_MAX_POSITION	(WK_MAX_DIMENSION * WK_MAX_OUTPUTS)
 
-struct drm_mode_create_dumb;
-
-/* wulkan_drv.c */
-extern struct workqueue_struct *wk_wq;
-
-/* wulkan_fence.c */
-int wk_fence_from_eventfd(struct drm_device *dev, void *data,
-			      struct drm_file *file);
-
-/* wulkan_gem.c */
-int wk_dumb_create(struct drm_file *file, struct drm_device *dev,
-		       struct drm_mode_create_dumb *args);
-int wk_prime_fd_to_handle(struct drm_device *dev,
-			      struct drm_file *file_priv, int prime_fd,
-			      uint32_t *handle);
-int wk_dmabuf_to_shared_ioctl(struct drm_device *dev, void *data,
-				  struct drm_file *file);
-
-/* wulkan_host.c */
-void wk_host_init(void);
-void wk_host_unhook(void);
-void wk_host_exit(void);
-int wk_claim_host_resource_ioctl(struct drm_device *dev,
-				     void *data, struct drm_file *file);
-void wk_shared_luid(struct file *shared, u32 *low, s32 *high);
-
 /* wulkan_kms.c */
-unsigned int wk_default_refresh_mhz(void);
-int wk_display_init(struct wk_display *disp, const u64 *primary_modifiers);
+int wk_display_init(struct wk_display *disp);
 void wk_display_fini(struct wk_display *disp);
 void wk_release_flip_locked(struct wk_output *out, u64 seq);
 void wk_master_set(struct drm_device *dev, struct drm_file *file,
-		       bool from_open);
+		   bool from_open);
 void wk_master_drop(struct drm_device *dev, struct drm_file *file);
 
 /* wulkan_presenter.c */
-int wk_presenter_open(struct drm_device *dev, struct drm_file *file);
-void wk_presenter_postclose(struct drm_device *dev, struct drm_file *file);
 void wk_stop_presenting(struct drm_device *dev, struct wk_presenter *priv);
 int wk_get_frame_ioctl(struct drm_device *dev, void *data,
-			   struct drm_file *file);
+		       struct drm_file *file);
 int wk_read_pixels_ioctl(struct drm_device *dev, void *data,
-			     struct drm_file *file);
+			 struct drm_file *file);
 int wk_ack_frame_ioctl(struct drm_device *dev, void *data,
-			   struct drm_file *file);
+		       struct drm_file *file);
 int wk_set_mode_ioctl(struct drm_device *dev, void *data,
-			  struct drm_file *file);
+		      struct drm_file *file);
 int wk_shift_vblank_ioctl(struct drm_device *dev, void *data,
-			      struct drm_file *file);
+			  struct drm_file *file);
 __poll_t wk_poll(struct file *filp, struct poll_table_struct *wait);
 
 #endif /* WULKAN_KMS_H */

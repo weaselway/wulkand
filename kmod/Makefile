@@ -1,5 +1,5 @@
 obj-m := wulkan.o
-wulkan-y := wulkan_drv.o wulkan_gem.o wulkan_kms.o wulkan_presenter.o
+wulkan-y := wulkan_drv.o wulkan_kms.o wulkan_presenter.o
 KDIR ?= /root/wulkan/linux
 KCC ?= gcc-13
 

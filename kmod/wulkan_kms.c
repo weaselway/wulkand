@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-#include <linux/module.h>
-#include <linux/timer.h>
+#include <linux/slab.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
@@ -8,7 +7,6 @@
 #include <drm/drm_edid.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
-#include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_probe_helper.h>
@@ -26,45 +24,31 @@
  * damaged, bumps the output's sequence number and wakes the presenter. Each
  * output's vblank is an hrtimer at its mode's refresh rate, which the
  * presenter sets to that of the client's monitor, and moves in time with
- * WK_SHIFT_VBLANK. Every flip completes on a vblank, so the compositor
- * sees presentation times on a regular grid; a flip that brings a new frame
- * also waits for the presenter to take that frame (WK_ACK_FRAME), which
- * holds the compositor to the rate the frames can be read back at.
+ * WK_SHIFT_VBLANK. A flip completes on a vblank, so the compositor sees
+ * presentation times on a regular grid; a flip that brings a new frame also
+ * waits for the presenter to take that frame (WK_ACK_FRAME), see
+ * wk_release_flip_locked().
  *
  * The set of outputs is fixed at probe time; a client's monitor coming or
  * going is a connector being connected or disconnected (WK_SET_MODE).
  */
 
-static unsigned int flip_timeout_ms = 100;
-module_param(flip_timeout_ms, uint, 0644);
-MODULE_PARM_DESC(flip_timeout_ms,
-		 "Complete a page flip after this many ms if the presenter has not acknowledged the frame (0 = do not wait for it)");
-
-static unsigned int width = 1920;
-module_param(width, uint, 0444);
-MODULE_PARM_DESC(width, "Width of the first output's mode until a presenter sets one");
-
-static unsigned int height = 1080;
-module_param(height, uint, 0444);
-MODULE_PARM_DESC(height, "Height of the first output's mode until a presenter sets one");
-
-static unsigned int refresh = 60;
-module_param(refresh, uint, 0444);
-MODULE_PARM_DESC(refresh, "Refresh rate in Hz of the outputs' modes until a presenter sets one");
-
-unsigned int wk_default_refresh_mhz(void)
-{
-	return clamp(refresh, 1U, WK_MAX_REFRESH_MHZ / 1000) * 1000;
-}
-
+/* Complete a page flip after this time if the presenter has not acknowledged the frame. */
+#define WK_FLIP_TIMEOUT_MS	100
 #define WK_CURSOR_SIZE	256
 
 static const u32 wk_primary_formats[] = {
 	DRM_FORMAT_XRGB8888,
 	DRM_FORMAT_ARGB8888,
-	/* The 10-bit formats Mesa's d3d12 driver can allocate (DXGI R10G10B10A2) */
+	/* What Direct3D 12 can share with 10 bits (DXGI R10G10B10A2) */
 	DRM_FORMAT_XBGR2101010,
 	DRM_FORMAT_ABGR2101010,
+};
+
+static const u64 wk_primary_modifiers[] = {
+	WK_FORMAT_MOD_SCANOUT,
+	DRM_FORMAT_MOD_LINEAR,	/* dumb buffers */
+	DRM_FORMAT_MOD_INVALID,
 };
 
 static const u32 wk_cursor_formats[] = {
@@ -85,7 +69,7 @@ static void wk_bump_all_locked(struct wk_display *disp)
 }
 
 static int wk_plane_atomic_check(struct drm_plane *plane,
-				     struct drm_atomic_state *state)
+				 struct drm_atomic_state *state)
 {
 	struct drm_plane_state *new_state =
 		drm_atomic_get_new_plane_state(state, plane);
@@ -103,7 +87,7 @@ static int wk_plane_atomic_check(struct drm_plane *plane,
 }
 
 static void wk_add_damage(struct wk_output *out,
-			      const struct drm_rect *clip)
+			  const struct drm_rect *clip)
 {
 	struct wk_rect *rect;
 
@@ -123,7 +107,7 @@ static void wk_add_damage(struct wk_output *out,
 }
 
 /* Hand a Colorspace or EOTF the commit brought to the presenter, as a frame
- * that needs to be read in full. With frame_lock held. */
+ * that is new everywhere. With frame_lock held. */
 static void wk_apply_tag_locked(struct wk_output *out)
 {
 	if (!out->tag_pending)
@@ -135,7 +119,7 @@ static void wk_apply_tag_locked(struct wk_output *out)
 }
 
 static void wk_primary_atomic_update(struct drm_plane *plane,
-					 struct drm_atomic_state *state)
+				     struct drm_atomic_state *state)
 {
 	struct wk_display *disp = to_wk_display(plane->dev);
 	struct wk_output *out =
@@ -184,11 +168,9 @@ static void wk_primary_atomic_update(struct drm_plane *plane,
 	old_fb = out->primary_fb;
 	out->primary_fb = fb;
 
-	/* The presenter keeps one copy of the screen across all the buffers a
-	 * compositor flips between, so what it needs is the damage since the
-	 * previous frame -- which is what FB_DAMAGE_CLIPS carries. Without the
-	 * property the iterator yields the whole plane. A different size or
-	 * format invalidates the presenter's copy altogether. */
+	/* The presenter wants the damage since the previous frame, whatever
+	 * buffer that was in, which is what FB_DAMAGE_CLIPS carries. Without
+	 * the property the iterator yields the whole plane. */
 	if (!fb || !old_fb || fb->width != old_fb->width ||
 	    fb->height != old_fb->height || fb->format != old_fb->format) {
 		out->damage_full = true;
@@ -202,7 +184,7 @@ static void wk_primary_atomic_update(struct drm_plane *plane,
 
 	out->primary_seq++;
 	out->seq++;
-	/* Turning the plane off is nothing a presenter has to read back. */
+	/* Turning the plane off is nothing a presenter has to show. */
 	out->flip_seq = fb ? out->primary_seq : 0;
 	mutex_unlock(&disp->frame_lock);
 
@@ -212,7 +194,7 @@ static void wk_primary_atomic_update(struct drm_plane *plane,
 }
 
 static void wk_cursor_atomic_update(struct drm_plane *plane,
-					struct drm_atomic_state *state)
+				    struct drm_atomic_state *state)
 {
 	struct wk_display *disp = to_wk_display(plane->dev);
 	struct wk_output *out =
@@ -248,13 +230,11 @@ static void wk_cursor_atomic_update(struct drm_plane *plane,
 }
 
 static const struct drm_plane_helper_funcs wk_primary_helper_funcs = {
-	.prepare_fb	= drm_gem_plane_helper_prepare_fb,
 	.atomic_check	= wk_plane_atomic_check,
 	.atomic_update	= wk_primary_atomic_update,
 };
 
 static const struct drm_plane_helper_funcs wk_cursor_helper_funcs = {
-	.prepare_fb	= drm_gem_plane_helper_prepare_fb,
 	.atomic_check	= wk_plane_atomic_check,
 	.atomic_update	= wk_cursor_atomic_update,
 };
@@ -268,53 +248,10 @@ static const struct drm_plane_funcs wk_plane_funcs = {
 	.atomic_destroy_state	= drm_atomic_helper_plane_destroy_state,
 };
 
-/*
- * HOTSPOT_X/HOTSPOT_Y on the cursor planes, without DRIVER_CURSOR_HOTSPOT.
- *
- * The presenter wants the hotspot so the client can make the image a real
- * Windows cursor. The stock way to get the properties is the driver feature,
- * but that also hides the cursor plane from every client that does not set
- * DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT -- and KWin only sets it for a fixed
- * list of VM drivers, so it would lose the plane and draw the cursor into the
- * frame. Without the feature bit the plane stays visible to everyone, and both
- * mutter and KWin set the properties whenever they exist. drm core stores them
- * in the plane state once the plane's property pointers are set.
- *
- * wulkan does set the feature (mutter insists on it for a driver named
- * virtio_gpu) and shows the plane to everyone by other means; the core has
- * made the properties then.
- *
- * One pair of properties, attached to every cursor plane.
- */
-static int wk_cursor_attach_hotspot_properties(struct drm_plane *plane,
-						   struct drm_property **prop_x,
-						   struct drm_property **prop_y)
-{
-	if (plane->hotspot_x_property)
-		return 0;
-	if (!*prop_x)
-		*prop_x = drm_property_create_signed_range(plane->dev, 0,
-							   "HOTSPOT_X",
-							   INT_MIN, INT_MAX);
-	if (!*prop_y)
-		*prop_y = drm_property_create_signed_range(plane->dev, 0,
-							   "HOTSPOT_Y",
-							   INT_MIN, INT_MAX);
-	/* Properties are freed with the mode config. */
-	if (!*prop_x || !*prop_y)
-		return -ENOMEM;
-
-	drm_object_attach_property(&plane->base, *prop_x, 0);
-	drm_object_attach_property(&plane->base, *prop_y, 0);
-	plane->hotspot_x_property = *prop_x;
-	plane->hotspot_y_property = *prop_y;
-	return 0;
-}
-
 /* Complete a flip on the next vblank, or now if the CRTC is off. With the
  * device's event_lock held. */
 static void wk_complete_flip_locked(struct drm_crtc *crtc,
-					struct drm_pending_vblank_event *event)
+				    struct drm_pending_vblank_event *event)
 {
 	if (drm_crtc_vblank_get(crtc) == 0)
 		drm_crtc_arm_vblank_event(crtc, event);
@@ -326,10 +263,11 @@ static void wk_complete_flip_locked(struct drm_crtc *crtc,
  * Complete the flip that is being held back on @out, if @seq allows it. With
  * the device's event_lock held.
  *
- * A presenter that shows the buffers themselves cannot acknowledge ahead, and
- * the compositor commits so shortly before the vblank that its answer often
- * comes after it. Waiting for the next vblank would then halve the frame rate,
- * so the flip completes at once, with the time of the vblank just missed.
+ * The presenter shows the buffers themselves, so it acknowledges a frame only
+ * once it no longer reads the one before. The compositor commits so shortly
+ * before the vblank that the answer often comes after it. Waiting for the next
+ * vblank would then halve the frame rate, so the flip completes at once, with
+ * the time of the vblank just missed.
  */
 void wk_release_flip_locked(struct wk_output *out, u64 seq)
 {
@@ -338,7 +276,7 @@ void wk_release_flip_locked(struct wk_output *out, u64 seq)
 	if (!out->held_event || out->held_seq > seq)
 		return;
 
-	if (to_wk_display(crtc->dev)->direct && out->held_vblank &&
+	if (out->held_vblank &&
 	    drm_crtc_vblank_count(crtc) != out->held_count)
 		drm_crtc_send_vblank_event(crtc, out->held_event);
 	else
@@ -369,7 +307,7 @@ static void wk_flip_timeout(struct timer_list *timer)
  * there is none.
  */
 static void wk_crtc_atomic_begin(struct drm_crtc *crtc,
-				     struct drm_atomic_state *state)
+				 struct drm_atomic_state *state)
 {
 	struct wk_output *out = crtc_to_output(crtc);
 	struct drm_connector_state *conn_state =
@@ -394,19 +332,15 @@ static void wk_crtc_atomic_begin(struct drm_crtc *crtc,
 /*
  * Back-pressure. The compositor does not start its next frame for an output
  * before the flip event of the previous one. A commit that brings a new frame
- * gets its event only when a presenter says it has taken that frame, so a
- * compositor that renders faster than the frames can be read back waits here
- * instead of producing frames nobody sees. It also means the buffer a
- * readback was issued on is not rendered to again before the readback is
- * done: it can be reused two flips later at the earliest, and the presenter
- * acknowledges the one in between only after that.
+ * gets its event only when a presenter says it has taken that frame, so the
+ * compositor does not render faster than the frames are shown, nor into a
+ * buffer that is still being read.
  *
  * Without a presenter for the output, or if it does not answer within
- * flip_timeout_ms, the flip completes anyway. Either way it completes on the
- * vblank after that.
+ * WK_FLIP_TIMEOUT_MS, the flip completes anyway.
  */
 static void wk_crtc_atomic_flush(struct drm_crtc *crtc,
-				     struct drm_atomic_state *state)
+				 struct drm_atomic_state *state)
 {
 	struct wk_display *disp = to_wk_display(crtc->dev);
 	struct wk_output *out = crtc_to_output(crtc);
@@ -416,7 +350,7 @@ static void wk_crtc_atomic_flush(struct drm_crtc *crtc,
 	out->flip_seq = 0;
 
 	/* A new Colorspace or EOTF without a new frame: the frame on screen
-	 * again, to be read in full, and flipped like a new one. */
+	 * again, and flipped like a new one. */
 	if (out->tag_pending) {
 		mutex_lock(&disp->frame_lock);
 		wk_apply_tag_locked(out);
@@ -435,14 +369,13 @@ static void wk_crtc_atomic_flush(struct drm_crtc *crtc,
 	/* Cannot be there: the next commit waits for this event. */
 	wk_release_flip_locked(out, U64_MAX);
 
-	if (flip_seq > out->acked_seq && flip_timeout_ms &&
-	    atomic_read(&out->presenters) > 0) {
+	if (flip_seq > out->acked_seq && atomic_read(&out->presenters) > 0) {
 		out->held_event = event;
 		out->held_seq = flip_seq;
 		out->held_vblank = drm_crtc_vblank_get(crtc) == 0;
 		out->held_count = drm_crtc_vblank_count(crtc);
 		mod_timer(&out->flip_timer,
-			  jiffies + msecs_to_jiffies(flip_timeout_ms));
+			  jiffies + msecs_to_jiffies(WK_FLIP_TIMEOUT_MS));
 	} else {
 		wk_complete_flip_locked(crtc, event);
 	}
@@ -691,7 +624,7 @@ static bool wk_commit_ready(struct drm_atomic_state *state)
  * reads.
  */
 static int wk_atomic_commit(struct drm_device *dev,
-				struct drm_atomic_state *state, bool nonblock)
+			    struct drm_atomic_state *state, bool nonblock)
 {
 	int ret = drm_atomic_helper_commit(dev, state, nonblock);
 
@@ -712,19 +645,32 @@ static int wk_atomic_commit(struct drm_device *dev,
 	return 0;
 }
 
+/* The viewer can only open textures, and the presenter can only read dumb buffers. */
+static struct drm_framebuffer *wk_fb_create(struct drm_device *dev, struct drm_file *file,
+					    const struct drm_format_info *info,
+					    const struct drm_mode_fb_cmd2 *cmd)
+{
+	struct drm_gem_object *obj = drm_gem_object_lookup(file, cmd->handles[0]);
+	bool dumb;
+
+	if (!obj)
+		return ERR_PTR(-ENOENT);
+	dumb = to_wk_bo(obj)->vaddr;
+	drm_gem_object_put(obj);
+	if (dumb == (cmd->modifier[0] == WK_FORMAT_MOD_SCANOUT))
+		return ERR_PTR(-EINVAL);
+	return drm_gem_fb_create(dev, file, info, cmd);
+}
+
 static const struct drm_mode_config_funcs wk_mode_config_funcs = {
-	.fb_create	= drm_gem_fb_create,
+	.fb_create	= wk_fb_create,
 	.atomic_check	= drm_atomic_helper_check,
 	.atomic_commit	= wk_atomic_commit,
 };
 
 /* Output @out->index: its planes can only go on its own CRTC, and its encoder
  * only drives that CRTC, so each output is a separate screen. */
-static int wk_output_init(struct wk_display *disp,
-			      struct wk_output *out,
-			      const u64 *primary_modifiers,
-			      struct drm_property **hotspot_x,
-			      struct drm_property **hotspot_y)
+static int wk_output_init(struct wk_display *disp, struct wk_output *out)
 {
 	struct drm_device *dev = &disp->base;
 	u32 crtc_mask = BIT(out->index);
@@ -734,7 +680,7 @@ static int wk_output_init(struct wk_display *disp,
 				       &wk_plane_funcs,
 				       wk_primary_formats,
 				       ARRAY_SIZE(wk_primary_formats),
-				       primary_modifiers,
+				       wk_primary_modifiers,
 				       DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (ret)
 		return ret;
@@ -750,10 +696,6 @@ static int wk_output_init(struct wk_display *disp,
 		return ret;
 	drm_plane_helper_add(&out->cursor, &wk_cursor_helper_funcs);
 	drm_plane_enable_fb_damage_clips(&out->cursor);
-	ret = wk_cursor_attach_hotspot_properties(&out->cursor, hotspot_x,
-						      hotspot_y);
-	if (ret)
-		return ret;
 
 	ret = drm_crtc_init_with_planes(dev, &out->crtc, &out->primary,
 					&out->cursor, &wk_crtc_funcs, NULL);
@@ -802,11 +744,9 @@ static int wk_output_init(struct wk_display *disp,
 	return 0;
 }
 
-static int wk_modeset_init(struct wk_display *disp,
-			       const u64 *primary_modifiers)
+static int wk_modeset_init(struct wk_display *disp)
 {
 	struct drm_device *dev = &disp->base;
-	struct drm_property *hotspot_x = NULL, *hotspot_y = NULL;
 	unsigned int i;
 	int ret;
 
@@ -815,8 +755,6 @@ static int wk_modeset_init(struct wk_display *disp,
 		return ret;
 
 	dev->mode_config.funcs = &wk_mode_config_funcs;
-	dev->mode_config.min_width = 0;
-	dev->mode_config.min_height = 0;
 	dev->mode_config.max_width = WK_MAX_DIMENSION;
 	dev->mode_config.max_height = WK_MAX_DIMENSION;
 	dev->mode_config.cursor_width = WK_CURSOR_SIZE;
@@ -837,9 +775,7 @@ static int wk_modeset_init(struct wk_display *disp,
 		return ret;
 
 	for (i = 0; i < WK_MAX_OUTPUTS; i++) {
-		ret = wk_output_init(disp, &disp->outputs[i],
-					 primary_modifiers, &hotspot_x,
-					 &hotspot_y);
+		ret = wk_output_init(disp, &disp->outputs[i]);
 		if (ret)
 			return ret;
 	}
@@ -848,9 +784,7 @@ static int wk_modeset_init(struct wk_display *disp,
 	return 0;
 }
 
-/* @primary_modifiers: for the primary planes, ends with DRM_FORMAT_MOD_INVALID;
- * NULL for linear only. */
-int wk_display_init(struct wk_display *disp, const u64 *primary_modifiers)
+int wk_display_init(struct wk_display *disp)
 {
 	unsigned int i;
 	int ret;
@@ -862,9 +796,9 @@ int wk_display_init(struct wk_display *disp, const u64 *primary_modifiers)
 
 		out->index = i;
 		timer_setup(&out->flip_timer, wk_flip_timeout, 0);
-		out->mode_width = clamp(width, 64U, (unsigned int)WK_MAX_DIMENSION);
-		out->mode_height = clamp(height, 64U, (unsigned int)WK_MAX_DIMENSION);
-		out->mode_refresh_mhz = wk_default_refresh_mhz();
+		out->mode_width = 1920;
+		out->mode_height = 1080;
+		out->mode_refresh_mhz = WK_DEFAULT_REFRESH_MHZ;
 	}
 	/* The first output stands for the client's screen until a presenter
 	 * says what its screens are. */
@@ -873,7 +807,7 @@ int wk_display_init(struct wk_display *disp, const u64 *primary_modifiers)
 	ret = drm_vblank_init(&disp->base, WK_MAX_OUTPUTS);
 	if (ret)
 		return ret;
-	return wk_modeset_init(disp, primary_modifiers);
+	return wk_modeset_init(disp);
 }
 
 /* After the device is unregistered. */
@@ -904,7 +838,7 @@ void wk_display_fini(struct wk_display *disp)
  * anything that only probes the device. The display is owned from the master's
  * first primary plane commit, see wk_primary_atomic_update(). */
 void wk_master_set(struct drm_device *dev, struct drm_file *file,
-		       bool from_open)
+		   bool from_open)
 {
 	struct wk_display *disp = to_wk_display(dev);
 
