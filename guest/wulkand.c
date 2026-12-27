@@ -24,7 +24,12 @@
 #include "../proto/wulkan_ioctl.h"
 #include "../proto/wulkan_proto.h"
 
-#define SHARE "/mnt/wslgshm"
+/*
+ * When a terminal with other rights is opened (elevated or not), WSL unmounts
+ * every virtiofs share but those below this directory of its own.
+ */
+#define WSL_MOUNTS "/run/wsl/virtiofs-mounts"
+#define SHARE WSL_MOUNTS "/wulkan"
 #define FUSE_MAGIC 0x65735546
 
 static void die(const char *what)
@@ -39,10 +44,15 @@ static void mount_share(void)
 
 	if (!statfs(SHARE, &fs) && fs.f_type == FUSE_MAGIC)
 		return;
+	mkdir("/run/wsl", 0755);
+	mkdir(WSL_MOUNTS, 0755);
 	if (mkdir(SHARE, 0700) && errno != EEXIST)
 		die("mkdir " SHARE);
 	if (mount("wslg", SHARE, "virtiofs", 0, "dax=always"))
 		die("mount " SHARE);
+	/* or WSL's unmount in another mount namespace takes this one with it */
+	if (mount(NULL, SHARE, NULL, MS_PRIVATE, NULL))
+		die("make " SHARE " private");
 }
 
 static void read_vm_id(char *id, size_t size)
