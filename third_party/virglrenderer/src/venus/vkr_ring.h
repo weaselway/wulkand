@@ -100,6 +100,7 @@ struct vkr_ring {
    int prio;
    atomic_bool started;
    atomic_bool pending_notify;
+   uint64_t last_notify;
    atomic_bool monitor;
    uint64_t virtqueue_seqno;
 };
