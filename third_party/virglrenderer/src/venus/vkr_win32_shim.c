@@ -392,6 +392,9 @@ vkr_win32_device_install_shim(struct vkr_device *dev)
    }
 
    /* --- Intel driver workaround shims --- */
+   if (!vkr_physical_device_is_intel(dev->physical_device))
+      return;
+
    vk->CreateDescriptorSetLayout = vkr_win32_CreateDescriptorSetLayout;
 
    /* --- Deferred destruction shims ---
@@ -423,7 +426,6 @@ vkr_win32_device_install_shim(struct vkr_device *dev)
    vk->DestroyQueryPool = vkr_win32_DestroyQueryPool;
    if (vk->DestroyAccelerationStructureKHR)
       vk->DestroyAccelerationStructureKHR = vkr_win32_DestroyAccelerationStructureKHR;
-
 }
 
 void

@@ -42,8 +42,8 @@ vkr_win32_relax(const volatile atomic_uint *addr, uint32_t value);
  *   - ImportFenceFdKHR  (translates to ImportFenceWin32HandleKHR)
  *   - ImportSemaphoreFdKHR (translates to ImportSemaphoreWin32HandleKHR)
  *
- * Also installs deferred-destroy shims for all non-dispatchable object
- * types to prevent Intel driver crashes from handle value reuse.
+ * On Intel's driver, also installs deferred-destroy shims for all
+ * non-dispatchable object types to prevent crashes from handle value reuse.
  */
 void
 vkr_win32_device_install_shim(struct vkr_device *dev);

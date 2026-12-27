@@ -58,6 +58,13 @@ struct vkr_physical_device {
 };
 VKR_DEFINE_OBJECT_CAST(physical_device, VK_OBJECT_TYPE_PHYSICAL_DEVICE, VkPhysicalDevice)
 
+/* Whether to work around the bugs of Intel's Windows driver. */
+static inline bool
+vkr_physical_device_is_intel(const struct vkr_physical_device *physical_dev)
+{
+   return physical_dev->properties.vendorID == 0x8086;
+}
+
 static inline bool
 vkr_format_can_scanout(VkFormat format)
 {
