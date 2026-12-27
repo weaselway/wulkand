@@ -1331,6 +1331,7 @@ static int wk_ctl_release(struct inode *inode, struct file *filp)
 
 	if (wk) {
 		drm_dev_unplug(&wk->dxg.base);
+		wake_up_all(&wk->dxg.frame_wq); /* tell the presenter */
 		/* first: a commit may wait for a fence of the host */
 		wk_disconnect(wk);
 		dxgdrm_display_fini(&wk->dxg);
