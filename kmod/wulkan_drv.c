@@ -1115,6 +1115,9 @@ static int wk_open(struct drm_device *drm, struct drm_file *drm_file)
 	for (int i = 0; i < WK_MAX_RINGS; i++)
 		INIT_LIST_HEAD(&file->fences[i]);
 	drm_file->driver_priv = file;
+	/* DRIVER_CURSOR_HOTSPOT hides the cursor plane from clients that do not
+	 * ask for it. Show it to all: the hotspot is a hint here. */
+	drm_file->supports_virtualized_cursor_plane = true;
 	return 0;
 }
 
@@ -1157,7 +1160,10 @@ static const struct file_operations wk_drm_fops = {
 
 static const struct drm_driver wk_driver = {
 	.driver_features = DRIVER_GEM | DRIVER_RENDER | DRIVER_SYNCOBJ |
-			   DRIVER_SYNCOBJ_TIMELINE | DRIVER_MODESET | DRIVER_ATOMIC,
+			   DRIVER_SYNCOBJ_TIMELINE | DRIVER_MODESET | DRIVER_ATOMIC |
+			   /* mutter uses atomic mode setting on a "virtio_gpu"
+			    * only with this */
+			   DRIVER_CURSOR_HOTSPOT,
 	.open = wk_open,
 	.postclose = wk_postclose,
 	.master_set = dxgdrm_master_set,
