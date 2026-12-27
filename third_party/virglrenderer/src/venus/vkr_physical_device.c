@@ -82,11 +82,20 @@ vkr_physical_device_init_id_properties(struct vkr_physical_device *physical_dev)
 
    VkPhysicalDevice handle = physical_dev->base.handle.physical_device;
    physical_dev->id_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+   VkPhysicalDeviceExternalMemoryHostPropertiesEXT host_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
+      .pNext = &physical_dev->id_properties,
+   };
    VkPhysicalDeviceProperties2 props2 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-      .pNext = &physical_dev->id_properties
+      .pNext = physical_dev->EXT_external_memory_host ? (void *)&host_props
+                                                      : &physical_dev->id_properties,
    };
    vk->GetPhysicalDeviceProperties2(handle, &props2);
+   if (host_props.minImportedHostPointerAlignment > 4096)
+      vkr_log("the driver imports host memory with an alignment of %" PRIu64
+              " bytes, but the pool has 4096: allocations will fail",
+              (uint64_t)host_props.minImportedHostPointerAlignment);
 
    /* FNV-1a over the UUIDs that decide whether opaque handles are compatible */
    uint64_t hash = 0xcbf29ce484222325;
