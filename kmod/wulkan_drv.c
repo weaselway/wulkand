@@ -1249,6 +1249,7 @@ static int wk_ctl_start(struct wk_ctl *ctl, const struct wk_start *args)
 		goto err_put;
 	}
 
+	wk->dxg.direct = true;
 	err = dxgdrm_display_init(&wk->dxg, wk_primary_modifiers);
 	if (err)
 		goto err_put;
