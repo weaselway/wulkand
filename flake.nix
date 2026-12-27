@@ -1,8 +1,7 @@
 {
   description = "wulkan: Venus and Zink in WSL2 on the Windows Vulkan driver";
 
-  # The kernel trees, the module builder and nixpkgs come through dxgdrm, whose
-  # display the driver shares.
+  # The kernel trees, the module builder and nixpkgs come through dxgdrm.
   inputs = {
     # shortcut: the branch with the parts wulkan needs, back to main after its merge.
     dxgdrm.url = "github:weaselway/dxgdrm?ref=weaselway/wulkan";
@@ -36,12 +35,7 @@
             preBuild = args.preBuild + ''
               cp -r ${./proto} proto
             '';
-            external = pkgs.runCommand "wulkan-kmod-source" { } ''
-              cp -r ${./kmod} $out
-              chmod u+w $out
-              mkdir $out/dxgdrm
-              cp ${dxgdrm}/dxgdrm_*.[ch] $out/dxgdrm/
-            '';
+            external = ./kmod;
             install = map (ko: if ko == "M/dxgdrm.ko" then "M/wulkan.ko" else ko) args.install;
             postInstall = ''
               for ko in $out/lib/modules/*/extra/*.ko; do

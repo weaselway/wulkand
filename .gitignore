@@ -4,6 +4,5 @@ guest/wulkand
 spike/clip_*.h
 test/*.h
 test/dmabuf
-kmod/dxgdrm/
 test/present
 test/*.exe
