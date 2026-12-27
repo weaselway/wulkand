@@ -15,7 +15,8 @@
  *
  * weaselwayd is the one presenter and uses the same code for dxgdrm. So the structs, the
  * flags and the order of the ioctls have to stay the same as in dxgdrm_drm.h; what only
- * dxgdrm uses is reserved here.
+ * dxgdrm uses is reserved here. What dxgdrm lacks (WK_FRAME_HOST, @host_res and the
+ * higher ioctl numbers), weaselwayd defines itself.
  */
 #ifndef WULKAN_DISPLAY_H
 #define WULKAN_DISPLAY_H
