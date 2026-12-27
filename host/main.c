@@ -352,6 +352,24 @@ connect_to_vm(const char *vm_id, unsigned port)
    }
 }
 
+/*
+ * One Vulkan instance for as long as we run. Without any the loader unloads the
+ * Windows driver, and loading it again takes over 3 s: a compositor that probes
+ * its devices one by one would wait for that every time.
+ */
+static DWORD WINAPI
+keep_driver_loaded(UNUSED void *arg)
+{
+   HMODULE vulkan = LoadLibraryA("vulkan-1.dll");
+   PFN_vkCreateInstance create =
+      vulkan ? (PFN_vkCreateInstance)(void *)GetProcAddress(vulkan, "vkCreateInstance") : NULL;
+   VkInstance instance;
+   if (!create || create(&(VkInstanceCreateInfo){ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO },
+                         NULL, &instance) != VK_SUCCESS)
+      fprintf(stderr, "cannot load the Vulkan driver ahead\n");
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -374,6 +392,7 @@ main(int argc, char **argv)
    resources = _mesa_hash_table_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
    contexts = _mesa_hash_table_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
 
+   CreateThread(NULL, 0, keep_driver_loaded, NULL, 0, NULL);
    connect_to_vm(argv[1], argc > 2 ? atoi(argv[2]) : WK_VSOCK_PORT);
 
    struct wk_msg msg;
