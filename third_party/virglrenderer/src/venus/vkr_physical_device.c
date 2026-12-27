@@ -105,8 +105,27 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
 
    VkPhysicalDevice handle = physical_dev->base.handle.physical_device;
-   vk->GetPhysicalDeviceMemoryProperties(handle, &physical_dev->memory_properties);
+   VkPhysicalDeviceMemoryProperties *props = &physical_dev->memory_properties;
+   vk->GetPhysicalDeviceMemoryProperties(handle, props);
 
+   /* HOST_VISIBLE memory is imported from the pool (see vkr_device_memory.c), which is
+    * system memory. If the GPU has types for system memory that are not DEVICE_LOCAL, its
+    * DEVICE_LOCAL types are in its own memory and cannot import the pool. So the guest
+    * must not see those as HOST_VISIBLE.
+    */
+   const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+   bool system_types = false;
+   for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
+      const VkMemoryPropertyFlags flags = props->memoryTypes[i].propertyFlags;
+      system_types |= (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
+                      !(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+   }
+   for (uint32_t i = 0; system_types && i < props->memoryTypeCount; i++) {
+      if (props->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+         props->memoryTypes[i].propertyFlags &= ~host;
+   }
 }
 
 static bool
@@ -714,6 +733,7 @@ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties2(
       vn_replace_vkGetPhysicalDeviceMemoryProperties2_args_handle(args);
       vk->GetPhysicalDeviceMemoryProperties2(args->physicalDevice,
                                              args->pMemoryProperties);
+      args->pMemoryProperties->memoryProperties = physical_dev->memory_properties;
    }
 }
 
