@@ -9,25 +9,25 @@
 #include <time.h>
 #include <xf86drm.h>
 #include <drm/drm.h>
-#include "dxgdrm_drm.h"
+#include "../proto/wulkan_display.h"
 
-#define WK(nr) ((nr) + DRM_DXGDRM_WULKAN_OFFSET)
+#define WK(nr) ((nr) + DRM_WK_WULKAN_OFFSET)
 
 int main(int argc, char **argv)
 {
-	struct drm_dxgdrm_get_frame frame = {};
+	struct wk_get_frame frame = {};
 	int fd = open(argc > 1 ? argv[1] : "", O_RDWR | O_CLOEXEC), frames = 0;
 	time_t last = time(NULL);
 
 	if (fd < 0)
 		return perror("open"), 1;
 	if (argc > 4) {
-		struct drm_dxgdrm_set_mode mode = {
-			.flags = DXGDRM_MODE_CONNECTED,
+		struct wk_set_mode mode = {
+			.flags = WK_MODE_CONNECTED,
 			.width = atoi(argv[2]), .height = atoi(argv[3]),
 			.refresh_mhz = atoi(argv[4]),
 		};
-		if (drmIoctl(fd, WK(DRM_IOCTL_DXGDRM_SET_MODE), &mode))
+		if (drmIoctl(fd, WK(DRM_IOCTL_WK_SET_MODE), &mode))
 			return perror("SET_MODE"), 1;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -37,14 +37,14 @@ int main(int argc, char **argv)
 		frame.output = 0;
 		frame.timeout_ms = 1000;
 		frame.flags = 0;
-		if (drmIoctl(fd, WK(DRM_IOCTL_DXGDRM_GET_FRAME), &frame)) {
+		if (drmIoctl(fd, WK(DRM_IOCTL_WK_GET_FRAME), &frame)) {
 			if (errno != ETIME)
 				return perror("GET_FRAME"), 1;
 		} else if (frame.primary_seq != primary) {
-			struct drm_dxgdrm_ack_frame ack = { .primary_seq = frame.primary_seq };
+			struct wk_ack_frame ack = { .primary_seq = frame.primary_seq };
 
 			frames++;
-			if (drmIoctl(fd, WK(DRM_IOCTL_DXGDRM_ACK_FRAME), &ack))
+			if (drmIoctl(fd, WK(DRM_IOCTL_WK_ACK_FRAME), &ack))
 				return perror("ACK_FRAME"), 1;
 		}
 		if (time(NULL) == last)

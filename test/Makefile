@@ -16,7 +16,7 @@ pattern_frag.h: pattern.frag
 # the presenter and the Windows side of kms.sh
 .PHONY: kms
 kms: present scanout.exe
-present: present.c ../kmod/dxgdrm/dxgdrm_drm.h
-	$(CC) $(CFLAGS) $$(pkg-config --cflags --libs libdrm) -I../kmod/dxgdrm -o $@ $< $$(pkg-config --libs libdrm)
+present: present.c ../proto/wulkan_display.h
+	$(CC) $(CFLAGS) $$(pkg-config --cflags --libs libdrm) -o $@ $< $$(pkg-config --libs libdrm)
 scanout.exe: scanout.cpp
 	x86_64-w64-mingw32-g++ -O1 -g -Wall -o $@ $< -static -ld3d11 -ldxgi -ldxguid -luuid

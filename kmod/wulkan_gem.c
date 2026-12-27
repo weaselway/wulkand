@@ -12,19 +12,19 @@
 #include <drm/drm_prime.h>
 #include <drm/drm_vma_manager.h>
 
-#include "dxgdrm_drv.h"
+#include "wulkan_kms.h"
 
 /* A shared handle has no size the kernel could know. The framebuffer helper
  * checks the object against the framebuffer's size, so claim one that is
  * large enough for any mode this device accepts. Nothing maps these. */
-#define DXGDRM_SHARED_SIZE	SZ_1G
-#define DXGDRM_DUMB_MAX_SIZE	SZ_256M
+#define WK_SHARED_SIZE	SZ_1G
+#define WK_DUMB_MAX_SIZE	SZ_256M
 
-static atomic64_t dxgdrm_buffer_ids;
+static atomic64_t wk_buffer_ids;
 
-static void dxgdrm_gem_free(struct drm_gem_object *obj)
+static void wk_gem_free(struct drm_gem_object *obj)
 {
-	struct dxgdrm_gem *gem = to_dxgdrm_gem(obj);
+	struct wk_gem *gem = to_wk_gem(obj);
 
 	if (gem->shared)
 		fput(gem->shared);
@@ -33,9 +33,9 @@ static void dxgdrm_gem_free(struct drm_gem_object *obj)
 	kfree(gem);
 }
 
-static vm_fault_t dxgdrm_gem_fault(struct vm_fault *vmf)
+static vm_fault_t wk_gem_fault(struct vm_fault *vmf)
 {
-	struct dxgdrm_gem *gem = to_dxgdrm_gem(vmf->vma->vm_private_data);
+	struct wk_gem *gem = to_wk_gem(vmf->vma->vm_private_data);
 	struct page *page;
 
 	if (vmf->pgoff >= gem->base.size >> PAGE_SHIFT)
@@ -50,16 +50,16 @@ static vm_fault_t dxgdrm_gem_fault(struct vm_fault *vmf)
 	return 0;
 }
 
-static const struct vm_operations_struct dxgdrm_gem_vm_ops = {
-	.fault	= dxgdrm_gem_fault,
+static const struct vm_operations_struct wk_gem_vm_ops = {
+	.fault	= wk_gem_fault,
 	.open	= drm_gem_vm_open,
 	.close	= drm_gem_vm_close,
 };
 
-static int dxgdrm_gem_mmap(struct drm_gem_object *obj,
+static int wk_gem_mmap(struct drm_gem_object *obj,
 			   struct vm_area_struct *vma)
 {
-	struct dxgdrm_gem *gem = to_dxgdrm_gem(obj);
+	struct wk_gem *gem = to_wk_gem(obj);
 
 	if (!gem->vaddr)
 		return -ENODEV;
@@ -73,45 +73,45 @@ static int dxgdrm_gem_mmap(struct drm_gem_object *obj,
 /* Nothing here has pages: a shared handle is opaque and dumb buffers are
  * vmalloc memory. Saying so keeps drm_gem_map_dma_buf() from WARNing when
  * another device attaches to one of our dma-bufs. */
-static struct sg_table *dxgdrm_gem_get_sg_table(struct drm_gem_object *obj)
+static struct sg_table *wk_gem_get_sg_table(struct drm_gem_object *obj)
 {
 	return ERR_PTR(-EOPNOTSUPP);
 }
 
-static const struct drm_gem_object_funcs dxgdrm_gem_funcs = {
-	.free	= dxgdrm_gem_free,
-	.get_sg_table = dxgdrm_gem_get_sg_table,
-	.mmap	= dxgdrm_gem_mmap,
-	.vm_ops	= &dxgdrm_gem_vm_ops,
+static const struct drm_gem_object_funcs wk_gem_funcs = {
+	.free	= wk_gem_free,
+	.get_sg_table = wk_gem_get_sg_table,
+	.mmap	= wk_gem_mmap,
+	.vm_ops	= &wk_gem_vm_ops,
 };
 
-static struct dxgdrm_gem *dxgdrm_gem_create(struct drm_device *dev, size_t size)
+static struct wk_gem *wk_gem_create(struct drm_device *dev, size_t size)
 {
-	struct dxgdrm_gem *gem;
+	struct wk_gem *gem;
 
 	gem = kzalloc(sizeof(*gem), GFP_KERNEL);
 	if (!gem)
 		return NULL;
 
-	gem->base.funcs = &dxgdrm_gem_funcs;
-	gem->id = atomic64_inc_return(&dxgdrm_buffer_ids);
+	gem->base.funcs = &wk_gem_funcs;
+	gem->id = atomic64_inc_return(&wk_buffer_ids);
 	drm_gem_private_object_init(dev, &gem->base, size);
 	return gem;
 }
 
-int dxgdrm_dumb_create(struct drm_file *file, struct drm_device *dev,
+int wk_dumb_create(struct drm_file *file, struct drm_device *dev,
 		       struct drm_mode_create_dumb *args)
 {
-	struct dxgdrm_gem *gem;
+	struct wk_gem *gem;
 	u64 pitch, size;
 	int ret;
 
 	pitch = DIV_ROUND_UP((u64)args->width * args->bpp, 8);
 	size = PAGE_ALIGN(pitch * args->height);
-	if (!size || size > DXGDRM_DUMB_MAX_SIZE)
+	if (!size || size > WK_DUMB_MAX_SIZE)
 		return -EINVAL;
 
-	gem = dxgdrm_gem_create(dev, size);
+	gem = wk_gem_create(dev, size);
 	if (!gem)
 		return -ENOMEM;
 
@@ -150,18 +150,18 @@ out:
  * one-handle-per-buffer rule that would close Mesa's handle for the same
  * buffer along with it.
  */
-static bool dxgdrm_is_shared_resource(struct file *file)
+static bool wk_is_shared_resource(struct file *file)
 {
 	return file->f_path.mnt->mnt_sb->s_magic == ANON_INODE_FS_MAGIC &&
 	       !strcmp(file->f_path.dentry->d_name.name, "dxgresource");
 }
 
-int dxgdrm_prime_fd_to_handle(struct drm_device *dev,
+int wk_prime_fd_to_handle(struct drm_device *dev,
 			      struct drm_file *file_priv, int prime_fd,
 			      uint32_t *handle)
 {
 	struct dma_buf *dmabuf;
-	struct dxgdrm_gem *gem;
+	struct wk_gem *gem;
 	struct file *shared;
 	int ret;
 
@@ -175,18 +175,18 @@ int dxgdrm_prime_fd_to_handle(struct drm_device *dev,
 	shared = fget(prime_fd);
 	if (!shared)
 		return -EBADF;
-	if (!dxgdrm_is_shared_resource(shared)) {
+	if (!wk_is_shared_resource(shared)) {
 		fput(shared);
 		return -EINVAL;
 	}
 
-	gem = dxgdrm_gem_create(dev, DXGDRM_SHARED_SIZE);
+	gem = wk_gem_create(dev, WK_SHARED_SIZE);
 	if (!gem) {
 		fput(shared);
 		return -ENOMEM;
 	}
 	gem->shared = shared;
-	dxgdrm_shared_luid(shared, &gem->luid_low, &gem->luid_high);
+	wk_shared_luid(shared, &gem->luid_low, &gem->luid_high);
 
 	ret = drm_gem_handle_create(file_priv, &gem->base, handle);
 	drm_gem_object_put(&gem->base);
@@ -200,13 +200,13 @@ int dxgdrm_prime_fd_to_handle(struct drm_device *dev,
  * importer the shared handle inside. It takes fds, not GEM handles, so it
  * never touches a handle the caller's compositor holds for the same object.
  */
-int dxgdrm_dmabuf_to_shared_ioctl(struct drm_device *dev, void *data,
+int wk_dmabuf_to_shared_ioctl(struct drm_device *dev, void *data,
 				  struct drm_file *file)
 {
-	struct drm_dxgdrm_dmabuf_to_shared *args = data;
+	struct wk_dmabuf_to_shared *args = data;
 	struct drm_gem_object *obj;
 	struct dma_buf *dmabuf;
-	struct dxgdrm_gem *gem;
+	struct wk_gem *gem;
 	int fd;
 
 	dmabuf = dma_buf_get(args->dmabuf_fd);
@@ -220,7 +220,7 @@ int dxgdrm_dmabuf_to_shared_ioctl(struct drm_device *dev, void *data,
 	if (IS_ERR(obj))
 		return -EINVAL;
 
-	gem = to_dxgdrm_gem(obj);
+	gem = to_wk_gem(obj);
 	if (!gem->shared) {
 		fd = -EINVAL;
 		goto out;

@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * What the parts of dxgdrm share. dxgdrm_drv.c has the overview; each other
+ * What the parts of dxgdrm share. wulkan_drv.c has the overview; each other
  * file is one part: fences, GEM objects, host resources, the virtual
  * display (kms) and the presenter's ioctls.
  */
-#ifndef _DXGDRM_DRV_H_
-#define _DXGDRM_DRV_H_
+#ifndef WULKAN_KMS_H
+#define WULKAN_KMS_H
 
 #include <linux/atomic.h>
 #include <linux/mutex.h>
@@ -21,13 +21,13 @@
 #include <drm/drm_plane.h>
 #include <drm/drm_vblank.h>
 
-#include "dxgdrm_drm.h"
+#include "../proto/wulkan_display.h"
 
 /*
  * One output of the virtual display: a CRTC with its planes, encoder and
  * connector, and what the presenter is told about it.
  */
-struct dxgdrm_output {
+struct wk_output {
 	unsigned int index;
 
 	struct drm_plane primary;
@@ -36,7 +36,7 @@ struct dxgdrm_output {
 	struct drm_encoder encoder;
 	struct drm_connector connector;
 
-	/* What the presenter is told, see dxgdrm_get_frame_ioctl(). Under the
+	/* What the presenter is told, see wk_get_frame_ioctl(). Under the
 	 * device's frame_lock. */
 	u64 seq;
 	u64 primary_seq;
@@ -45,15 +45,15 @@ struct dxgdrm_output {
 	struct drm_framebuffer *cursor_fb;
 	int cursor_x, cursor_y;
 	int cursor_hot_x, cursor_hot_y;
-	struct drm_dxgdrm_rect damage[DXGDRM_MAX_DAMAGE_RECTS];
+	struct wk_rect damage[WK_MAX_DAMAGE_RECTS];
 	unsigned int num_damage;
 	bool damage_full;
 	/* The connector's Colorspace and EOTF of the frame, see
-	 * dxgdrm_crtc_atomic_begin(). */
+	 * wk_crtc_atomic_begin(). */
 	u32 colorspace, eotf;
 
 	/* Whether the connector is connected, and the one mode it offers and
-	 * where it sits, see dxgdrm_set_mode_ioctl(). Under frame_lock. */
+	 * where it sits, see wk_set_mode_ioctl(). Under frame_lock. */
 	bool connected;
 	unsigned int mode_width, mode_height, mode_refresh_mhz;
 	unsigned int x, y, width_mm, height_mm;
@@ -67,7 +67,7 @@ struct dxgdrm_output {
 	u32 pending_colorspace, pending_eotf;
 
 	/*
-	 * Flip throttling, see dxgdrm_crtc_atomic_flush(). @flip_seq is the
+	 * Flip throttling, see wk_crtc_atomic_flush(). @flip_seq is the
 	 * primary_seq of the commit in progress if it brought a new frame, 0
 	 * otherwise; only the commit itself touches it. The rest is under
 	 * the device's event_lock.
@@ -80,36 +80,36 @@ struct dxgdrm_output {
 	bool held_vblank;
 	u64 held_count;
 	struct timer_list flip_timer;
-	/* Open files that have called DXGDRM_GET_FRAME for this output. */
+	/* Open files that have called WK_GET_FRAME for this output. */
 	atomic_t presenters;
 
-	/* See dxgdrm_crtc_handle_vblank_timeout(). */
+	/* See wk_crtc_handle_vblank_timeout(). */
 	atomic64_t vblank_shift_ns;
 	u32 vblank_period_ns;
 	ktime_t vblank_anchor;
 };
 
-struct dxgdrm_device {
+struct wk_display {
 	struct drm_device base;
 
-	struct dxgdrm_output outputs[DXGDRM_MAX_OUTPUTS];
+	struct wk_output outputs[WK_MAX_OUTPUTS];
 
 	/* Guards what the presenter is told about every output. */
 	struct mutex frame_lock;
 	wait_queue_head_t frame_wq;
 	/* A client holds DRM master, and @owned once it has committed to a
-	 * primary plane, see DXGDRM_FRAME_OWNED. Under frame_lock. */
+	 * primary plane, see WK_FRAME_OWNED. Under frame_lock. */
 	bool master;
 	bool owned;
 	/* The presenter shows the compositor's buffers themselves, and
 	 * acknowledges a frame once it no longer reads the one before, see
-	 * dxgdrm_release_flip_locked(). */
+	 * wk_release_flip_locked(). */
 	bool direct;
 
 	struct drm_property *hotplug_mode_update;
 };
 
-#define to_dxgdrm(dev) container_of(dev, struct dxgdrm_device, base)
+#define to_wk_display(dev) container_of(dev, struct wk_display, base)
 
 /*
  * GEM objects.
@@ -117,82 +117,82 @@ struct dxgdrm_device {
  * A wrapped D3D12 shared handle (@shared), a dumb buffer (@vaddr), or, in
  * wulkan's driver, a resource of wulkan-host.exe (@host_res).
  */
-struct dxgdrm_gem {
+struct wk_gem {
 	struct drm_gem_object base;
 	struct file *shared;
 	void *vaddr;
 	u32 host_res;
 	/* For the presenter's import cache. */
 	u64 id;
-	/* The host adapter of @shared, from dxgdrm_shared_luid() at import. */
+	/* The host adapter of @shared, from wk_shared_luid() at import. */
 	u32 luid_low;
 	s32 luid_high;
 };
 
-#define to_dxgdrm_gem(obj) container_of(obj, struct dxgdrm_gem, base)
+#define to_wk_gem(obj) container_of(obj, struct wk_gem, base)
 
 /* What poll() needs to know about an open file: the outputs it has called
- * DXGDRM_GET_FRAME for, and the sequence number that call last left it with
+ * WK_GET_FRAME for, and the sequence number that call last left it with
  * for each. The start of drm_file.driver_priv. */
-struct dxgdrm_file {
+struct wk_presenter {
 	unsigned long presenting;	/* bit i: output i */
-	u64 seen_seq[DXGDRM_MAX_OUTPUTS];
+	u64 seen_seq[WK_MAX_OUTPUTS];
 };
 
-#define DXGDRM_MAX_DIMENSION	8192
-#define DXGDRM_MAX_REFRESH_MHZ	1000000
+#define WK_MAX_DIMENSION	8192
+#define WK_MAX_REFRESH_MHZ	1000000
 /* Where an output may sit in the layout: far enough for every output side by side. */
-#define DXGDRM_MAX_POSITION	(DXGDRM_MAX_DIMENSION * DXGDRM_MAX_OUTPUTS)
+#define WK_MAX_POSITION	(WK_MAX_DIMENSION * WK_MAX_OUTPUTS)
 
 struct drm_mode_create_dumb;
 
-/* dxgdrm_drv.c */
-extern struct workqueue_struct *dxgdrm_wq;
+/* wulkan_drv.c */
+extern struct workqueue_struct *wk_wq;
 
-/* dxgdrm_fence.c */
-int dxgdrm_fence_from_eventfd(struct drm_device *dev, void *data,
+/* wulkan_fence.c */
+int wk_fence_from_eventfd(struct drm_device *dev, void *data,
 			      struct drm_file *file);
 
-/* dxgdrm_gem.c */
-int dxgdrm_dumb_create(struct drm_file *file, struct drm_device *dev,
+/* wulkan_gem.c */
+int wk_dumb_create(struct drm_file *file, struct drm_device *dev,
 		       struct drm_mode_create_dumb *args);
-int dxgdrm_prime_fd_to_handle(struct drm_device *dev,
+int wk_prime_fd_to_handle(struct drm_device *dev,
 			      struct drm_file *file_priv, int prime_fd,
 			      uint32_t *handle);
-int dxgdrm_dmabuf_to_shared_ioctl(struct drm_device *dev, void *data,
+int wk_dmabuf_to_shared_ioctl(struct drm_device *dev, void *data,
 				  struct drm_file *file);
 
-/* dxgdrm_host.c */
-void dxgdrm_host_init(void);
-void dxgdrm_host_unhook(void);
-void dxgdrm_host_exit(void);
-int dxgdrm_claim_host_resource_ioctl(struct drm_device *dev,
+/* wulkan_host.c */
+void wk_host_init(void);
+void wk_host_unhook(void);
+void wk_host_exit(void);
+int wk_claim_host_resource_ioctl(struct drm_device *dev,
 				     void *data, struct drm_file *file);
-void dxgdrm_shared_luid(struct file *shared, u32 *low, s32 *high);
+void wk_shared_luid(struct file *shared, u32 *low, s32 *high);
 
-/* dxgdrm_kms.c */
-unsigned int dxgdrm_default_refresh_mhz(void);
-int dxgdrm_display_init(struct dxgdrm_device *dxg, const u64 *primary_modifiers);
-void dxgdrm_display_fini(struct dxgdrm_device *dxg);
-void dxgdrm_release_flip_locked(struct dxgdrm_output *out, u64 seq);
-void dxgdrm_master_set(struct drm_device *dev, struct drm_file *file,
+/* wulkan_kms.c */
+unsigned int wk_default_refresh_mhz(void);
+int wk_display_init(struct wk_display *disp, const u64 *primary_modifiers);
+void wk_display_fini(struct wk_display *disp);
+void wk_release_flip_locked(struct wk_output *out, u64 seq);
+void wk_master_set(struct drm_device *dev, struct drm_file *file,
 		       bool from_open);
-void dxgdrm_master_drop(struct drm_device *dev, struct drm_file *file);
+void wk_master_drop(struct drm_device *dev, struct drm_file *file);
 
-/* dxgdrm_presenter.c */
-int dxgdrm_open(struct drm_device *dev, struct drm_file *file);
-void dxgdrm_postclose(struct drm_device *dev, struct drm_file *file);
-void dxgdrm_stop_presenting(struct drm_device *dev, struct dxgdrm_file *priv);
-int dxgdrm_get_frame_ioctl(struct drm_device *dev, void *data,
+/* wulkan_presenter.c */
+int wk_presenter_open(struct drm_device *dev, struct drm_file *file);
+void wk_presenter_postclose(struct drm_device *dev, struct drm_file *file);
+void wk_stop_presenting(struct drm_device *dev, struct wk_presenter *priv);
+int wk_get_frame_ioctl(struct drm_device *dev, void *data,
 			   struct drm_file *file);
-int dxgdrm_read_pixels_ioctl(struct drm_device *dev, void *data,
+int wk_read_pixels_ioctl(struct drm_device *dev, void *data,
 			     struct drm_file *file);
-int dxgdrm_ack_frame_ioctl(struct drm_device *dev, void *data,
+int wk_ack_frame_ioctl(struct drm_device *dev, void *data,
 			   struct drm_file *file);
-int dxgdrm_set_mode_ioctl(struct drm_device *dev, void *data,
+int wk_set_mode_ioctl(struct drm_device *dev, void *data,
 			  struct drm_file *file);
-int dxgdrm_shift_vblank_ioctl(struct drm_device *dev, void *data,
+int wk_shift_vblank_ioctl(struct drm_device *dev, void *data,
 			      struct drm_file *file);
-__poll_t dxgdrm_poll(struct file *filp, struct poll_table_struct *wait);
+__poll_t wk_poll(struct file *filp, struct poll_table_struct *wait);
 
-#endif /* _DXGDRM_DRV_H_ */
+#endif /* WULKAN_KMS_H */

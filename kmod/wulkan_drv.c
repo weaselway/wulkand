@@ -7,7 +7,7 @@
  * stream. Mappable memory is part of one file on a virtiofs DAX mount ("the pool") which
  * wulkan-host.exe maps as well.
  *
- * The device is also a virtual display, with the code of dxgdrm (dxgdrm_kms.c). Its
+ * The device is also a virtual display, with the code of dxgdrm (wulkan_kms.c). Its
  * planes show D3D12 textures that wulkan-host.exe made, so the presenter only passes a
  * resource id on to the viewer.
  */
@@ -38,7 +38,7 @@
 #include <drm/drm_syncobj.h>
 #include <drm/virtgpu_drm.h>
 
-#include "dxgdrm/dxgdrm_drv.h"
+#include "wulkan_kms.h"
 #include "../proto/wulkan_ioctl.h"
 #include "../proto/wulkan_proto.h"
 
@@ -50,7 +50,7 @@
 #define WK_MAX_SYNCOBJS 4096
 
 struct wk_dev {
-	struct dxgdrm_device dxg;	/* the DRM device and its virtual display */
+	struct wk_display disp;	/* the DRM device and its virtual display */
 	struct file *pool;
 	u64 pool_size;
 	void *capset;
@@ -84,7 +84,7 @@ struct wk_dev {
 };
 
 struct wk_file {
-	struct dxgdrm_file presenter;	/* must be first, see there */
+	struct wk_presenter presenter;	/* must be first, see there */
 	u32 ctx;	/* 0 before CONTEXT_INIT */
 	u32 num_rings;
 	u64 fence_context;
@@ -99,7 +99,7 @@ struct wk_fence {
 };
 
 struct wk_bo {
-	struct dxgdrm_gem gem;	/* host_res is the resource id */
+	struct wk_gem gem;	/* host_res is the resource id */
 	u64 pool_offset;
 };
 
@@ -114,7 +114,7 @@ struct wk_request {
 	struct wk_blob_created reply;
 };
 
-#define to_wk_dev(d) container_of(d, struct wk_dev, dxg.base)
+#define to_wk_dev(d) container_of(d, struct wk_dev, disp.base)
 #define to_wk_bo(o) container_of(o, struct wk_bo, gem.base)
 
 /* messages */
@@ -376,13 +376,13 @@ static void wk_rx_work(struct work_struct *work)
 		if (n == -EAGAIN)
 			return;
 		if (n <= 0) {
-			drm_info(&wk->dxg.base, "connection to the host is gone\n");
+			drm_info(&wk->disp.base, "connection to the host is gone\n");
 			wk_set_dead(wk);
 			return;
 		}
 		wk->rx_len += n;
 	}
-	drm_err(&wk->dxg.base, "bad message %u from the host\n", msg->type);
+	drm_err(&wk->disp.base, "bad message %u from the host\n", msg->type);
 	wk_set_dead(wk);
 }
 
@@ -597,8 +597,8 @@ static struct drm_framebuffer *wk_fb_create(struct drm_device *drm, struct drm_f
 	return drm_gem_fb_create(drm, drm_file, info, cmd);
 }
 
-/* dxgdrm_gem.c calls this when it imports D3D12 handles, which this driver does not do. */
-void dxgdrm_shared_luid(struct file *shared, u32 *low, s32 *high)
+/* wulkan_gem.c calls this when it imports D3D12 handles, which this driver does not do. */
+void wk_shared_luid(struct file *shared, u32 *low, s32 *high)
 {
 }
 
@@ -1079,11 +1079,11 @@ out:
 }
 
 #define WK_PRESENTER_IOCTL(ioctl, function)                                    \
-	[DRM_DXGDRM_WULKAN_OFFSET + DRM_DXGDRM_##ioctl] = {                    \
-		.cmd = DRM_IOCTL_DXGDRM_##ioctl + DRM_DXGDRM_WULKAN_OFFSET,    \
+	[DRM_WK_WULKAN_OFFSET + DRM_WK_##ioctl] = {                    \
+		.cmd = DRM_IOCTL_WK_##ioctl + DRM_WK_WULKAN_OFFSET,    \
 		.func = function,                                              \
 		.flags = DRM_RENDER_ALLOW,                                     \
-		.name = "DXGDRM_" #ioctl,                                      \
+		.name = "WK_" #ioctl,                                      \
 	}
 
 static const struct drm_ioctl_desc wk_ioctls[] = {
@@ -1095,11 +1095,11 @@ static const struct drm_ioctl_desc wk_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(VIRTGPU_GET_CAPS, wk_ioctl_get_caps, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(VIRTGPU_RESOURCE_CREATE_BLOB, wk_ioctl_create_blob, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(VIRTGPU_CONTEXT_INIT, wk_ioctl_context_init, DRM_RENDER_ALLOW),
-	WK_PRESENTER_IOCTL(GET_FRAME, dxgdrm_get_frame_ioctl),
-	WK_PRESENTER_IOCTL(READ_PIXELS, dxgdrm_read_pixels_ioctl),
-	WK_PRESENTER_IOCTL(ACK_FRAME, dxgdrm_ack_frame_ioctl),
-	WK_PRESENTER_IOCTL(SET_MODE, dxgdrm_set_mode_ioctl),
-	WK_PRESENTER_IOCTL(SHIFT_VBLANK, dxgdrm_shift_vblank_ioctl),
+	WK_PRESENTER_IOCTL(GET_FRAME, wk_get_frame_ioctl),
+	WK_PRESENTER_IOCTL(READ_PIXELS, wk_read_pixels_ioctl),
+	WK_PRESENTER_IOCTL(ACK_FRAME, wk_ack_frame_ioctl),
+	WK_PRESENTER_IOCTL(SET_MODE, wk_set_mode_ioctl),
+	WK_PRESENTER_IOCTL(SHIFT_VBLANK, wk_shift_vblank_ioctl),
 };
 
 /* DRM device */
@@ -1127,7 +1127,7 @@ static void wk_postclose(struct drm_device *drm, struct drm_file *drm_file)
 	struct wk_dev *wk = to_wk_dev(drm);
 	LIST_HEAD(fences);
 
-	dxgdrm_stop_presenting(drm, &file->presenter);
+	wk_stop_presenting(drm, &file->presenter);
 	if (file->ctx) {
 		wk_send(wk, wk_tx_alloc(WK_CTX_DESTROY, file->ctx, 0));
 		spin_lock(&wk->lock);
@@ -1151,7 +1151,7 @@ static const struct file_operations wk_drm_fops = {
 	.release = drm_release,
 	.unlocked_ioctl = drm_ioctl,
 	.compat_ioctl = drm_compat_ioctl,
-	.poll = dxgdrm_poll,
+	.poll = wk_poll,
 	.read = drm_read,
 	.llseek = noop_llseek,
 	.mmap = drm_gem_mmap,
@@ -1166,9 +1166,9 @@ static const struct drm_driver wk_driver = {
 			   DRIVER_CURSOR_HOTSPOT,
 	.open = wk_open,
 	.postclose = wk_postclose,
-	.master_set = dxgdrm_master_set,
-	.master_drop = dxgdrm_master_drop,
-	.dumb_create = dxgdrm_dumb_create,
+	.master_set = wk_master_set,
+	.master_drop = wk_master_drop,
+	.dumb_create = wk_dumb_create,
 	.ioctls = wk_ioctls,
 	.num_ioctls = ARRAY_SIZE(wk_ioctls),
 	.fops = &wk_drm_fops,
@@ -1218,7 +1218,7 @@ static int wk_ctl_start(struct wk_ctl *ctl, const struct wk_start *args)
 	pdev = platform_device_register_simple("wulkan", PLATFORM_DEVID_AUTO, NULL, 0);
 	if (IS_ERR(pdev))
 		return PTR_ERR(pdev);
-	wk = __drm_dev_alloc(&pdev->dev, &wk_driver, sizeof(*wk), offsetof(struct wk_dev, dxg.base));
+	wk = __drm_dev_alloc(&pdev->dev, &wk_driver, sizeof(*wk), offsetof(struct wk_dev, disp.base));
 	if (IS_ERR(wk)) {
 		platform_device_unregister(pdev);
 		return PTR_ERR(wk);
@@ -1230,7 +1230,7 @@ static int wk_ctl_start(struct wk_ctl *ctl, const struct wk_start *args)
 	INIT_WORK(&wk->tx_work, wk_tx_work);
 	xa_init(&wk->files);
 	xa_init(&wk->requests);
-	err = drmm_add_action_or_reset(&wk->dxg.base, wk_dev_release, NULL);
+	err = drmm_add_action_or_reset(&wk->disp.base, wk_dev_release, NULL);
 	if (err)
 		goto err_put;
 
@@ -1243,7 +1243,7 @@ static int wk_ctl_start(struct wk_ctl *ctl, const struct wk_start *args)
 	}
 	if (!IS_DAX(file_inode(wk->pool)) ||
 	    (wk->pool->f_mode & (FMODE_READ | FMODE_WRITE)) != (FMODE_READ | FMODE_WRITE)) {
-		drm_err(&wk->dxg.base, "the pool must be a DAX file, opened read-write\n");
+		drm_err(&wk->disp.base, "the pool must be a DAX file, opened read-write\n");
 		err = -EINVAL;
 		goto err_put;
 	}
@@ -1255,18 +1255,18 @@ static int wk_ctl_start(struct wk_ctl *ctl, const struct wk_start *args)
 		goto err_put;
 	}
 
-	wk->dxg.direct = true;
-	err = dxgdrm_display_init(&wk->dxg, wk_primary_modifiers);
+	wk->disp.direct = true;
+	err = wk_display_init(&wk->disp, wk_primary_modifiers);
 	if (err)
 		goto err_put;
-	wk_mode_config_funcs = *wk->dxg.base.mode_config.funcs;
+	wk_mode_config_funcs = *wk->disp.base.mode_config.funcs;
 	wk_mode_config_funcs.fb_create = wk_fb_create;
-	wk->dxg.base.mode_config.funcs = &wk_mode_config_funcs;
+	wk->disp.base.mode_config.funcs = &wk_mode_config_funcs;
 
 	err = wk_connect(wk);
 	if (err)
 		goto err_put;
-	err = drm_dev_register(&wk->dxg.base, 0);
+	err = drm_dev_register(&wk->disp.base, 0);
 	if (err) {
 		wk_disconnect(wk);
 		goto err_put;
@@ -1277,7 +1277,7 @@ static int wk_ctl_start(struct wk_ctl *ctl, const struct wk_start *args)
 	return 0;
 
 err_put:
-	drm_dev_put(&wk->dxg.base);
+	drm_dev_put(&wk->disp.base);
 	platform_device_unregister(pdev);
 	return err;
 }
@@ -1330,12 +1330,12 @@ static int wk_ctl_release(struct inode *inode, struct file *filp)
 	struct wk_dev *wk = ctl->wk;
 
 	if (wk) {
-		drm_dev_unplug(&wk->dxg.base);
-		wake_up_all(&wk->dxg.frame_wq); /* tell the presenter */
+		drm_dev_unplug(&wk->disp.base);
+		wake_up_all(&wk->disp.frame_wq); /* tell the presenter */
 		/* first: a commit may wait for a fence of the host */
 		wk_disconnect(wk);
-		dxgdrm_display_fini(&wk->dxg);
-		drm_dev_put(&wk->dxg.base);
+		wk_display_fini(&wk->disp);
+		drm_dev_put(&wk->disp.base);
 		platform_device_unregister(ctl->pdev);
 	}
 	mutex_destroy(&ctl->lock);
