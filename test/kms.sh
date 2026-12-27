@@ -1,10 +1,11 @@
 #!/bin/bash
 # usage: kms.sh <vulkan|gles2> <name> <client command...>
 # Runs sway on the virtual display with one client and a presenter (present.c). Then reads
-# the frame on Windows (scanout.exe in C:\wulkan) to <name>.ppm, next to grim's <name>.png.
+# the frame on Windows (scanout.exe) to <name>.ppm in $OUT, next to grim's <name>.png.
+# Start it from the Windows desktop: an SSH session does not see the name of the texture.
 RENDERER=$1 NAME=$2; shift 2; exec < /dev/null
 D=$(realpath "$(dirname "$0")")
-OUT=${OUT:-/root/wulkan/out}; mkdir -p "$OUT"
+OUT=${OUT:-out}; mkdir -p "$OUT"
 export XDG_RUNTIME_DIR=$(mktemp -d) MESA_LOADER_DRIVER_OVERRIDE=zink venus_implicit_fencing=true
 export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json
 export WLR_BACKENDS=drm WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=$RENDERER LIBSEAT_BACKEND=${SEAT:-seatd}
@@ -24,11 +25,7 @@ CLIENT=$!
 sleep "${WAIT:-5}"
 tail -3 "$OUT/$NAME.present.log"
 RES=$(tail -1 "$OUT/$NAME.present.log" | sed 's/.*res \([0-9]*\),.*/\1/')
-# In the interactive session: an SSH session does not see the name of the texture.
-(cd /mnt/c/wulkan && rm -f scanout.ppm &&
-	schtasks.exe /create /tn wulkan-scanout /tr "conhost.exe --headless cmd /c cd /d C:\\wulkan & scanout.exe $RES scanout.ppm > scanout.log" /sc once /st 00:00 /it /f &&
-	schtasks.exe /run /tn wulkan-scanout) > /dev/null 2>&1
-sleep 2; cat /mnt/c/wulkan/scanout.log; cp /mnt/c/wulkan/scanout.ppm "$OUT/$NAME.ppm"
+"$D/scanout.exe" "$RES" "$(wslpath -w "$OUT/$NAME.ppm")"
 timeout 10 grim "$OUT/$NAME.png" || echo "grim failed"
 kill $CLIENT; sleep 0.5; kill $SWAY; wait $SWAY; kill $PRESENT
 rm -rf "$XDG_RUNTIME_DIR"

@@ -3,7 +3,7 @@
 # Runs headless sway on the wulkan render node with one client. Writes <name>.png (a
 # screenshot), <name>.sway.log, and <name>.client.log (with WAYLAND_DEBUG) to $OUT.
 RENDERER=$1 NAME=$2; shift 2
-OUT=${OUT:-/root/wulkan/out}; mkdir -p "$OUT"
+OUT=${OUT:-out}; mkdir -p "$OUT"
 export XDG_RUNTIME_DIR=$(mktemp -d) MESA_LOADER_DRIVER_OVERRIDE=zink
 export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json
 export WLR_BACKENDS=headless WLR_RENDERER=$RENDERER
