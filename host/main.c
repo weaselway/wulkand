@@ -297,18 +297,27 @@ handle_msg(struct work *work)
    ReleaseSRWLockExclusive(&ctx->lock);
 }
 
-static LONG WINAPI
-on_crash(EXCEPTION_POINTERS *e)
+static void
+print_address(const char *what, char *addr)
 {
-   char *addr = e->ExceptionRecord->ExceptionAddress;
    HMODULE module = NULL;
    char name[MAX_PATH] = "?";
    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                          GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                       addr, &module);
    GetModuleFileNameA(module, name, sizeof(name));
-   fprintf(stderr, "crash %08lx at %s+%llx\n", e->ExceptionRecord->ExceptionCode, name,
-           (unsigned long long)(addr - (char *)module));
+   fprintf(stderr, "%s %s+%llx\n", what, name, (unsigned long long)(addr - (char *)module));
+}
+
+static LONG WINAPI
+on_crash(EXCEPTION_POINTERS *e)
+{
+   fprintf(stderr, "crash %08lx\n", e->ExceptionRecord->ExceptionCode);
+   print_address("at", e->ExceptionRecord->ExceptionAddress);
+   void *stack[40];
+   const int depth = RtlCaptureStackBackTrace(0, 40, stack, NULL);
+   for (int i = 0; i < depth; i++)
+      print_address("  from", stack[i]);
    return EXCEPTION_EXECUTE_HANDLER;
 }
 
