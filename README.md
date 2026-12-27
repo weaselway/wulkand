@@ -67,5 +67,5 @@ Each is the average of two interleaved runs. Mesa (26.2.4 and 26.2.8) and sway (
 - The host trusts the guest. Do not use it with a VM you do not trust.
 - With `venus_implicit_fencing=true`, Mesa does not wait until the compositor has finished reading a buffer before the client draws into it again, so frames can tear. None of 480 captures did. Leave the variable out to be safe; vkmark is then several times slower.
 - Intel's Windows driver does not support the packed vertex format R11G11B10, which OpenGL 4.4 requires, so Zink reports OpenGL 4.3. With the `MESA_EXTENSION_OVERRIDE` setting above, Zink reports 4.6, but a program that uses this vertex format can draw wrong output or crash. OpenGL 4.4 to 4.6 is untested.
-- The host polls for commands and finished frames instead of sleeping, so it uses more CPU time while a client draws.
+- The host polls for up to 300 µs for commands and finished GPU work before it sleeps, because Windows wakes a thread 200 to 500 µs late. This uses CPU time while a client draws: about a fifth of a core for a full-screen window at 120 fps on a Core Ultra 7 268V.
 - All WSL distros share `/dev`. A distro with systemd re-applies its udev rules when it boots and gives the device nodes its own group numbers, which locks users of other distros out of the GPU. Run `systemctl mask systemd-udev-trigger.service` in the wulkan distro.

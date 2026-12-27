@@ -247,7 +247,7 @@ vkr_queue_wait_marker(struct vkr_queue *queue,
    struct vn_device_proc_table *vk = &queue->device->proc_table;
 
 #ifdef _WIN32
-   /* a blocked thread wakes up late, so only block for frames that take longer than 2ms */
+   /* a blocked thread wakes up about 200us late, so only block for longer GPU work */
    LARGE_INTEGER freq, start, now;
    QueryPerformanceFrequency(&freq);
    QueryPerformanceCounter(&start);
@@ -256,7 +256,7 @@ vkr_queue_wait_marker(struct vkr_queue *queue,
          return VK_SUCCESS;
       vkr_win32_relax(marker->done, 0);
       QueryPerformanceCounter(&now);
-   } while (now.QuadPart - start.QuadPart < freq.QuadPart / 500);
+   } while (now.QuadPart - start.QuadPart < freq.QuadPart * 3 / 10000);
 #endif
 
    return vk->WaitForFences(queue->device->base.handle.device, 1, &marker->fence, true,
