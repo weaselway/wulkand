@@ -289,7 +289,7 @@ vkr_context_create_resource(struct vkr_context *ctx,
    } else {
       struct vkr_device_memory *mem = vkr_context_get_object(ctx, blob_id);
       if (!mem || mem->base.type != VK_OBJECT_TYPE_DEVICE_MEMORY ||
-          !vkr_device_memory_export_blob(mem, blob_size, blob_flags, &blob))
+          !vkr_device_memory_export_blob(mem, blob_size, blob_flags, res_id, &blob))
          return false;
    }
 

@@ -54,6 +54,8 @@ enum virgl_resource_fd_type {
 };
 
 struct virgl_resource_vulkan_info {
+   /* the handle is a D3D12 texture instead of opaque Vulkan memory */
+   bool d3d12;
    uint8_t device_uuid[16];
    uint8_t driver_uuid[16];
    uint64_t allocation_size;

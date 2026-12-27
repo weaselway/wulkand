@@ -17,6 +17,8 @@ enum vkr_image_sharing {
    VKR_IMAGE_SHARED_LINEAR,
    /* optimal tiling, shared as OPAQUE_WIN32 */
    VKR_IMAGE_SHARED_OPTIMAL,
+   /* a D3D12 texture */
+   VKR_IMAGE_SHARED_SCANOUT,
 };
 
 /* What vkr_image_fix_create_info took out of a VkImageCreateInfo. */
@@ -32,6 +34,8 @@ struct vkr_image {
 
    enum vkr_image_sharing sharing;
    uint64_t modifier;
+   VkFormat format;
+   uint32_t width;
    uint32_t height;
 };
 VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)

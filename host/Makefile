@@ -5,7 +5,7 @@ CC   := x86_64-w64-mingw32-gcc
 INC  := -I. -include config.h -Icompat -I$(B)/gen -I$(B)/vk -I$(V) -I$(V)/mesa -I$(V)/mesa/compat -I$(V)/mesa/pipe -I$(V)/venus
 CFLAGS := -O2 -g -std=gnu11 -fno-strict-aliasing -D_WIN32_WINNT=0x0A00 $(INC) -MMD -MP \
           -Wall -Wno-unused-function -Werror=implicit-function-declaration -Werror=incompatible-pointer-types
-LIBS := -static -lws2_32 -lpthread -ldxguid -lole32
+LIBS := -static -lws2_32 -lpthread -ld3d12 -ldxgi -ldxguid -lole32
 
 VSRC := $(wildcard $(V)/venus/*.c) $(V)/mman_win32.c $(V)/virgl_util.c \
         $(addprefix $(V)/mesa/util/,anon_file.c bitscan.c hash_table.c os_file.c os_misc.c ralloc.c u_cpu_detect.c u_debug.c u_math.c)

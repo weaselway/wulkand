@@ -717,7 +717,9 @@ vkr_is_modifier_list(const VkBaseOutStructure *s)
           s->sType == VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT;
 }
 
-/* Two modifiers: the private one means optimal tiling, LINEAR means linear tiling. */
+/* The private modifier means optimal tiling, LINEAR means linear tiling, and WK_SCANOUT
+ * a D3D12 texture, also with optimal tiling.
+ */
 static void
 vkr_fill_modifier_list(const struct vkr_physical_device *physical_dev,
                        VkFormat format,
@@ -725,13 +727,24 @@ vkr_fill_modifier_list(const struct vkr_physical_device *physical_dev,
                        VkFormatFeatureFlags2 linear,
                        VkBaseOutStructure *s)
 {
-   VkDrmFormatModifierProperties2EXT props[2];
+   const VkFormatFeatureFlags2 scanout =
+      optimal & (VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+                 VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                 VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
+                 VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT |
+                 VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT |
+                 VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT);
+   VkDrmFormatModifierProperties2EXT props[3];
    uint32_t count = 0;
    /* only color formats with one plane */
    if (format <= VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) {
       if (optimal)
          props[count++] = (VkDrmFormatModifierProperties2EXT){
             physical_dev->private_modifier, 1, optimal
+         };
+      if (scanout && vkr_format_can_scanout(format))
+         props[count++] = (VkDrmFormatModifierProperties2EXT){
+            DRM_FORMAT_MOD_WK_SCANOUT, 1, scanout
          };
       if (linear)
          props[count++] =
@@ -816,14 +829,18 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
    VkPhysicalDeviceImageFormatInfo2 *info =
       (VkPhysicalDeviceImageFormatInfo2 *)args->pImageFormatInfo;
 
+   bool scanout = false;
    VkBaseInStructure *prev = vkr_find_prev_struct(
       info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
    if (prev) {
       const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mod = (const void *)prev->pNext;
       prev->pNext = prev->pNext->pNext;
+      scanout = mod->drmFormatModifier == DRM_FORMAT_MOD_WK_SCANOUT;
       if (info->format > VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
-          (mod->drmFormatModifier != DRM_FORMAT_MOD_LINEAR &&
-           mod->drmFormatModifier != physical_dev->private_modifier)) {
+          (scanout ? !vkr_format_can_scanout(info->format) ||
+                        (info->usage & VK_IMAGE_USAGE_STORAGE_BIT)
+                   : mod->drmFormatModifier != DRM_FORMAT_MOD_LINEAR &&
+                        mod->drmFormatModifier != physical_dev->private_modifier)) {
          args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
          return;
       }
@@ -837,7 +854,8 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
    if (ext && ext->handleType)
       ext->handleType = info->tiling == VK_IMAGE_TILING_LINEAR
                            ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
-                           : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+                        : scanout ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT
+                                  : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
 
    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
    args->ret = vk->GetPhysicalDeviceImageFormatProperties2(

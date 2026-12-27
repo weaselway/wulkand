@@ -13,6 +13,8 @@
 /* from drm_fourcc.h, which mingw does not have */
 #define DRM_FORMAT_MOD_LINEAR 0ULL
 #define DRM_FORMAT_MOD_INVALID ((1ULL << 56) - 1)
+/* a D3D12 texture that the viewer can open, the same as WK_FORMAT_MOD_SCANOUT in kmod */
+#define DRM_FORMAT_MOD_WK_SCANOUT (0xf0ULL << 56 | 2)
 
 struct vkr_physical_device {
    struct vkr_object base;
@@ -55,6 +57,13 @@ struct vkr_physical_device {
    struct list_head devices;
 };
 VKR_DEFINE_OBJECT_CAST(physical_device, VK_OBJECT_TYPE_PHYSICAL_DEVICE, VkPhysicalDevice)
+
+static inline bool
+vkr_format_can_scanout(VkFormat format)
+{
+   return format == VK_FORMAT_B8G8R8A8_UNORM ||
+          format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+}
 
 static inline uint32_t
 vkr_physical_device_host_visible_types(const struct vkr_physical_device *physical_dev)

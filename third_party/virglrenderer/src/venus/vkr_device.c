@@ -16,6 +16,7 @@
 #include "vkr_physical_device.h"
 #include "vkr_queue.h"
 #include "vkr_win32_shim.h"
+#include "wk_d3d12.h"
 
 static bool
 vkr_device_has_extension(const char *const *exts, uint32_t count, const char *name)
@@ -641,11 +642,13 @@ vkr_device_object_destroy(struct vkr_context *ctx,
       break;
    };
 
-   struct wk_block *block = obj->type == VK_OBJECT_TYPE_DEVICE_MEMORY
-                               ? ((struct vkr_device_memory *)obj)->block
-                               : NULL;
+   const struct vkr_device_memory *mem =
+      obj->type == VK_OBJECT_TYPE_DEVICE_MEMORY ? (void *)obj : NULL;
+   struct wk_block *block = mem ? mem->block : NULL;
+   void *texture = mem ? mem->texture : NULL;
    vkr_device_remove_object(ctx, dev, obj);
    wk_block_unref(block);
+   wk_texture_unref(texture);
 }
 
 void
