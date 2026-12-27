@@ -1,9 +1,9 @@
 obj-m := wulkan.o
 wulkan-y := wulkan_drv.o wulkan_kms.o wulkan_presenter.o
-KDIR ?= /root/wulkan/linux
-KCC ?= gcc-13
+# a built kernel tree; CC=... picks the compiler it was built with
+KDIR ?= /lib/modules/$(shell uname -r)/build
 
 all:
-	$(MAKE) -C $(KDIR) M=$(CURDIR) CC=$(KCC) LOCALVERSION= modules
+	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
 clean:
-	$(MAKE) -C $(KDIR) M=$(CURDIR) CC=$(KCC) clean
+	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
