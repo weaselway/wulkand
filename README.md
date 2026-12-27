@@ -36,6 +36,7 @@ export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json
 export MESA_LOADER_DRIVER_OVERRIDE=zink   # Mesa's default for virtio_gpu is virgl
 export ZINK_DEBUG=flushsync               # faster OpenGL
 export venus_implicit_fencing=true        # much faster Wayland clients, see "Limits"
+export MESA_EXTENSION_OVERRIDE=+GL_ARB_vertex_type_10f_11f_11f_rev   # OpenGL 4.6 instead of 4.3, see "Limits"
 ```
 
 ## Tests
@@ -46,7 +47,7 @@ export venus_implicit_fencing=true        # much faster Wayland clients, see "Li
 
 ## Benchmarks
 
-Measured on 2026-12-26 at 800x600 with the default suites and the environment above, both in headless sway with the gles2 renderer on the same Arc 140V. Weaselway is the NixOS distro on the same machine, with Mesa's D3D12 driver for OpenGL and Dozen for Vulkan. Its vkmark was rebuilt with `wayland-scanner`, because the nixpkgs package lacks the Wayland plugin.
+Measured on 2026-12-26 at 800x600 with the default suites and the environment above except `MESA_EXTENSION_OVERRIDE`, both in headless sway with the gles2 renderer on the same Arc 140V. Weaselway is the NixOS distro on the same machine, with Mesa's D3D12 driver for OpenGL and Dozen for Vulkan. Its vkmark was rebuilt with `wayland-scanner`, because the nixpkgs package lacks the Wayland plugin.
 
 | Benchmark | wulkan | Weaselway |
 | --- | --- | --- |
@@ -63,5 +64,6 @@ Each is the average of two interleaved runs. Mesa (26.2.4 and 26.2.8) and sway (
 - The host keeps some small destroyed objects (image views, pipelines, samplers) until the client's device is destroyed. This is a workaround for an Intel driver bug and makes long-running clients grow.
 - The host trusts the guest. Do not use it with a VM you do not trust.
 - With `venus_implicit_fencing=true`, Mesa does not wait until the compositor has finished reading a buffer before the client draws into it again, so frames can tear. None of 480 captures did. Leave the variable out to be safe; vkmark is then several times slower.
+- Intel's Windows driver does not support the packed vertex format R11G11B10, which OpenGL 4.4 requires, so Zink reports OpenGL 4.3. With the `MESA_EXTENSION_OVERRIDE` setting above, Zink reports 4.6, but a program that uses this vertex format can draw wrong output or crash. OpenGL 4.4 to 4.6 is untested.
 - The host polls for commands and finished frames instead of sleeping, so it uses more CPU time while a client draws.
 - All WSL distros share `/dev`. A distro with systemd re-applies its udev rules when it boots and gives the device nodes its own group numbers, which locks users of other distros out of the GPU. Run `systemctl mask systemd-udev-trigger.service` in the wulkan distro.
