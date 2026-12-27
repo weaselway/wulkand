@@ -43,7 +43,7 @@
 #include "../proto/wulkan_proto.h"
 
 /* A D3D12 texture. The same as DRM_FORMAT_MOD_WK_SCANOUT in the host. */
-#define WK_FORMAT_MOD_SCANOUT (0xf0ull << 56 | 2)
+#define WK_FORMAT_MOD_SCANOUT (0x70ull << 56 | 2)
 
 #define WK_MAX_RINGS 64
 #define WK_MAX_CMD_SIZE (64 << 20)

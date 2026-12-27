@@ -13,8 +13,8 @@ wulkan is a proof of concept that runs Mesa's Venus (Vulkan over virtio-gpu) and
 Buffers are shared between processes in three ways:
 
 - **Linear** buffers live in the pool. They can be mapped by the CPU.
-- **Tiled** buffers stay in GPU memory. The host shares them between its Vulkan devices with an opaque Win32 handle. In the guest they have a private format modifier (`0xf0...01`) that means "optimal tiling of exactly this driver". It contains a hash of the driver's UUID.
-- **Scanout** buffers are Direct3D 12 textures with the name `Local\wulkan-<id>` on Windows and the modifier `0xf0...02` in the guest. Any program in the same Windows session can open them.
+- **Tiled** buffers stay in GPU memory. The host shares them between its Vulkan devices with an opaque Win32 handle. In the guest they have a private format modifier (`0x70...01`) that means "optimal tiling of exactly this driver". It contains a hash of the driver's UUID.
+- **Scanout** buffers are Direct3D 12 textures with the name `Local\wulkan-<id>` on Windows and the modifier `0x70...02` in the guest. Any program in the same Windows session can open them.
 
 The module also is a display. It contains the KMS part of dxgdrm (built from its sources), so a compositor finds a virtual screen on the same device. A program in the guest, the presenter, takes the frames over dxgdrm's interface. In weaselway that is weaselwayd, which sends the id of each frame's texture to the viewer on Windows. `test/present.c` is a minimal presenter and `test/scanout.cpp` opens the textures on Windows.
 

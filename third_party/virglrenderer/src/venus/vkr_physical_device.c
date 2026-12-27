@@ -94,7 +94,9 @@ vkr_physical_device_init_id_properties(struct vkr_physical_device *physical_dev)
       hash = (hash ^ physical_dev->id_properties.driverUUID[i]) * 0x100000001b3;
    for (int i = 0; i < VK_UUID_SIZE; i++)
       hash = (hash ^ physical_dev->id_properties.deviceUUID[i]) * 0x100000001b3;
-   physical_dev->private_modifier = 0xf0ull << 56 | (hash >> 16) << 8 | 1;
+   /* Chromium stores both halves as signed 32 bit numbers and crashes on larger ones */
+   physical_dev->private_modifier =
+      (0x70ull << 56 | (hash >> 16) << 8 | 1) & ~(1ull << 31);
 }
 
 static void

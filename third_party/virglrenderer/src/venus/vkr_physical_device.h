@@ -14,7 +14,7 @@
 #define DRM_FORMAT_MOD_LINEAR 0ULL
 #define DRM_FORMAT_MOD_INVALID ((1ULL << 56) - 1)
 /* a D3D12 texture that the viewer can open, the same as WK_FORMAT_MOD_SCANOUT in kmod */
-#define DRM_FORMAT_MOD_WK_SCANOUT (0xf0ULL << 56 | 2)
+#define DRM_FORMAT_MOD_WK_SCANOUT (0x70ULL << 56 | 2)
 
 struct vkr_physical_device {
    struct vkr_object base;
