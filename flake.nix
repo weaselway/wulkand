@@ -4,7 +4,8 @@
   # The kernel trees, the module builder and nixpkgs come through dxgdrm, whose
   # display the driver shares.
   inputs = {
-    dxgdrm.url = "github:weaselway/dxgdrm";
+    # shortcut: the branch with the parts wulkan needs, back to main after its merge.
+    dxgdrm.url = "github:weaselway/dxgdrm?ref=weaselway/wulkan";
     nixpkgs.follows = "dxgdrm/nixpkgs";
   };
 
