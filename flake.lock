@@ -10,16 +10,15 @@
         "wsl-kernel": "wsl-kernel"
       },
       "locked": {
-        "lastModified": 1798394362,
-        "narHash": "sha256-yPVEVFj67FHg40zeA3qbs5xql6yJXw8/ueo33EOQ+kg=",
+        "lastModified": 1797783447,
+        "narHash": "sha256-UfF+JoqBKWVJyLLgnaGm37YtHyBz+78Ig/iHgjg9PqU=",
         "owner": "weaselway",
         "repo": "dxgdrm",
-        "rev": "7b1ebd0efd2d13d0def483e82386019582f1a8c9",
+        "rev": "067fdbb634389f020eef94cf06557d80e9b53096",
         "type": "github"
       },
       "original": {
         "owner": "weaselway",
-        "ref": "weaselway/wulkan",
         "repo": "dxgdrm",
         "type": "github"
       }

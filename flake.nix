@@ -3,8 +3,7 @@
 
   # The kernel trees, the module builder and nixpkgs come through dxgdrm.
   inputs = {
-    # shortcut: the branch with the parts wulkan needs, back to main after its merge.
-    dxgdrm.url = "github:weaselway/dxgdrm?ref=weaselway/wulkan";
+    dxgdrm.url = "github:weaselway/dxgdrm";
     nixpkgs.follows = "dxgdrm/nixpkgs";
   };
 
@@ -21,30 +20,54 @@
       mingw = pkgs.pkgsCross.mingwW64;
       inherit (dxgdrm.inputs) wsl-kernel;
 
-      # wulkan.ko for one kernel, next to the DRM modules that kernel lacks.
-      # Laid out like dxgdrm's package: `modprobe -d <package> wulkan`.
+      # The DRM modules that a kernel lacks, as in dxgdrm's flake.nix.
+      # (lib.hasInfix overflows the stack on a file this size.)
+      drmModules =
+        release:
+        let
+          config = builtins.readFile (wsl-kernel.lib.kernelConfig release);
+          has = re: builtins.length (builtins.split re config) > 1;
+        in
+        if has "\n# CONFIG_DRM is not set\n" then
+          [
+            "drivers/video/hdmi.ko"
+            "drivers/gpu/drm/drm.ko"
+            "drivers/gpu/drm/drm_kms_helper.ko"
+          ]
+        else if !has "\nCONFIG_DRM_KMS_HELPER=" then
+          [ "drivers/gpu/drm/drm_kms_helper.ko" ]
+        else
+          [ ];
+
+      # wulkan.ko for one kernel, next to those DRM modules. Laid out like dxgdrm's
+      # package: `modprobe -d <package> wulkan`.
       module =
         release:
         let
-          args = dxgdrm.lib.moduleArgs release;
+          drm = drmModules release;
         in
-        wsl-kernel.legacyPackages.${system}.mkModules (
-          args
-          // {
-            pname = "wulkan";
-            preBuild = args.preBuild + ''
+        wsl-kernel.legacyPackages.${system}.mkModules {
+          pname = "wulkan";
+          version = "0-${release}";
+          inherit release;
+          patches = lib.optional (drm != [ ]) "${dxgdrm}/kernel-drm-as-modules.patch";
+          preBuild =
+            lib.optionalString (drm != [ ]) ''
+              bash ${dxgdrm}/build-drm-modules.sh $makeFlags -j$NIX_BUILD_CORES
+            ''
+            + ''
               cp -r ${./proto} proto
             '';
-            external = ./kmod;
-            install = map (ko: if ko == "M/dxgdrm.ko" then "M/wulkan.ko" else ko) args.install;
-            postInstall = ''
-              for ko in $out/lib/modules/*/extra/*.ko; do
-                objcopy --remove-section=.BTF --remove-section=.BTF.base "$ko"
-              done
-              install -Dm644 ${./kmod/99-wulkan.rules} $out/lib/udev/rules.d/99-wulkan.rules
-            '';
-          }
-        );
+          external = ./kmod;
+          install = drm ++ [ "M/wulkan.ko" ];
+          # BTF (type information for BPF) would refer to the rebuilt vmlinux, not WSL's.
+          postInstall = ''
+            for ko in $out/lib/modules/*/extra/*.ko; do
+              objcopy --remove-section=.BTF --remove-section=.BTF.base "$ko"
+            done
+            install -Dm644 ${./kmod/99-wulkan.rules} $out/lib/udev/rules.d/99-wulkan.rules
+          '';
+        };
     in
     {
       packages.${system} = rec {
