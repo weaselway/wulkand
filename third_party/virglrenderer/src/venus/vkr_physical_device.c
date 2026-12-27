@@ -580,6 +580,21 @@ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties(
    *args->pMemoryProperties = physical_dev->memory_properties;
 }
 
+/*
+ * No rendering in the 10 bit format with blue first. Scanout textures are
+ * D3D12's, which has only the one with red first, and Mesa's EGL lists a config
+ * of that only if the other order is missing. Compositors take their formats
+ * from those configs, and would stay at 8 bit.
+ */
+static VkFormatFeatureFlags
+vkr_hidden_features(VkFormat format)
+{
+   return format == VK_FORMAT_A2R10G10B10_UNORM_PACK32
+             ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                  VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT
+             : 0;
+}
+
 static void
 vkr_dispatch_vkGetPhysicalDeviceFormatProperties(
    UNUSED struct vn_dispatch_context *dispatch,
@@ -592,6 +607,8 @@ vkr_dispatch_vkGetPhysicalDeviceFormatProperties(
    vn_replace_vkGetPhysicalDeviceFormatProperties_args_handle(args);
    vk->GetPhysicalDeviceFormatProperties(args->physicalDevice, args->format,
                                          args->pFormatProperties);
+   args->pFormatProperties->linearTilingFeatures &= ~vkr_hidden_features(args->format);
+   args->pFormatProperties->optimalTilingFeatures &= ~vkr_hidden_features(args->format);
 }
 
 static void
@@ -804,9 +821,16 @@ vkr_dispatch_vkGetPhysicalDeviceFormatProperties2(
    vk->GetPhysicalDeviceFormatProperties2(args->physicalDevice, args->format,
                                           args->pFormatProperties);
 
-   const VkFormatProperties *props = &args->pFormatProperties->formatProperties;
-   const VkFormatProperties3 *props3 =
+   VkFormatProperties *props = &args->pFormatProperties->formatProperties;
+   VkFormatProperties3 *props3 =
       vkr_find_struct(args->pFormatProperties->pNext, VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
+   const VkFormatFeatureFlags2 hidden = vkr_hidden_features(args->format);
+   props->linearTilingFeatures &= ~hidden;
+   props->optimalTilingFeatures &= ~hidden;
+   if (props3) {
+      props3->linearTilingFeatures &= ~hidden;
+      props3->optimalTilingFeatures &= ~hidden;
+   }
    while (removed_count--) {
       VkBaseOutStructure *list = removed[removed_count].list;
       list->pNext = removed[removed_count].prev->pNext;
