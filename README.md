@@ -61,7 +61,7 @@ Each is the average of two interleaved runs. Mesa (26.2.4 and 26.2.8) and sway (
 
 ## Limits
 
-- Tested on an Intel Arc 140V with driver 32.0.101.8991, Mesa 26.2.4, and kernel 6.18.64.2 only.
+- Tested on an Intel Arc 140V with driver 32.0.101.8991, Mesa 26.2.4 and 26.3.2, and kernel 6.18.64.2 only.
 - Clients do not survive a host restart. They abort, and new ones work.
 - The host keeps some small destroyed objects (image views, pipelines, samplers) until the client's device is destroyed. This is a workaround for an Intel driver bug and makes long-running clients grow.
 - The host trusts the guest. Do not use it with a VM you do not trust.
