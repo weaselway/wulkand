@@ -1,0 +1,5 @@
+# Like dxgdrm's: any user may use the render node, and Mesa opens the card node
+# too while it looks for devices. The device has no driver, so it is matched by
+# its name.
+SUBSYSTEM=="drm", KERNEL=="renderD*", KERNELS=="wulkan.*", MODE="0666"
+SUBSYSTEM=="drm", KERNEL=="card*", KERNELS=="wulkan.*", MODE="0666"

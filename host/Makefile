@@ -1,7 +1,9 @@
-# Builds wulkan-host.exe with mingw-w64. Vulkan headers come from the distro (libvulkan-dev).
+# Builds wulkan-host.exe with mingw-w64. Vulkan headers come from the distro (libvulkan-dev)
+# unless VULKAN_HEADERS says otherwise.
 V    := ../third_party/virglrenderer/src
 B    := ../build/host
 CC   := x86_64-w64-mingw32-gcc
+VULKAN_HEADERS ?= /usr/include
 INC  := -I. -include config.h -Icompat -I$(B)/gen -I$(B)/vk -I$(V) -I$(V)/mesa -I$(V)/mesa/compat -I$(V)/mesa/pipe -I$(V)/venus
 CFLAGS := -O2 -g -std=gnu11 -fno-strict-aliasing -D_WIN32_WINNT=0x0A00 $(INC) -MMD -MP \
           -Wall -Wno-unused-function -Werror=implicit-function-declaration -Werror=incompatible-pointer-types
@@ -19,8 +21,8 @@ $(B)/wulkan-host.exe: $(OBJ)
 $(OBJ): $(B)/gen/stamp
 $(B)/gen/stamp: $(V)/venus/vkr_device_object.py $(V)/venus/vkr_device_object.json
 	mkdir -p $(@D) $(B)/vk
-	ln -sfn /usr/include/vulkan $(B)/vk/vulkan
-	ln -sfn /usr/include/vk_video $(B)/vk/vk_video
+	ln -sfn $(VULKAN_HEADERS)/vulkan $(B)/vk/vulkan
+	ln -sfn $(VULKAN_HEADERS)/vk_video $(B)/vk/vk_video
 	python3 $< -o $(@D) $(word 2,$^)
 	touch $@
 $(B)/v/%.o: $(V)/%.c
