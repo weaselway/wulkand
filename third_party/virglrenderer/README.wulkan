@@ -1,4 +1,0 @@
-Subset of https://github.com/cmspam/winq-emu-virglrenderer (MIT), commit
-e80354b8f5a0dedc62374b905a181874682659cc. It holds the Venus renderer, the Mesa
-utility code and the few headers these need. The first commit of this directory
-is unmodified; `git log -p third_party` shows the changes made for wulkan.

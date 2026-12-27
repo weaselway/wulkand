@@ -4,7 +4,7 @@ wulkan runs Mesa's Venus (Vulkan over virtio-gpu) and Zink (OpenGL on Vulkan) in
 
 ## How it works
 
-`host/` builds `wulkan-host.exe`, a normal Windows process that contains the Venus part of virglrenderer (`third_party/`). It connects to the VM over a Hyper-V socket (vsock on the Linux side) and executes the Vulkan commands.
+`host/` builds `wulkan-host.exe`, a normal Windows process that contains the Venus part of [virglrenderer](https://github.com/weaselway/virglrenderer) (branch `wulkan`: upstream plus the Windows port). It connects to the VM over a Hyper-V socket (vsock on the Linux side) and executes the Vulkan commands.
 
 `kmod/` is a DRM driver that offers the virtio_gpu user space interface under the driver name `virtio_gpu`, so an unpatched Mesa uses it. It forwards commands over the socket, and implements fences and dma-buf.
 
@@ -28,7 +28,7 @@ The module also is a display, so a compositor finds a virtual screen on the same
 
 `nix build` builds all parts, the module for each supported WSL kernel. [Weaselway](https://github.com/weaselway/weaselway) uses that package.
 
-Without Nix, build in the distro. The Windows part uses mingw-w64. The module needs a built kernel tree that matches `uname -r` and the compiler that built it. WSL's kernels lack `drm_kms_helper`, and some all of DRM, so the tree has to build those as modules first; `flake.nix` shows how.
+Without Nix, build in the distro. The Windows part uses mingw-w64, Python with mako, and checkouts of virglrenderer and venus-protocol next to this one (`host/Makefile` has their paths). The module needs a built kernel tree that matches `uname -r` and the compiler that built it. WSL's kernels lack `drm_kms_helper`, and some all of DRM, so the tree has to build those as modules first; `flake.nix` shows how.
 
 ```sh
 make -C host -j8 all                    # build/host/wulkan-host.exe
@@ -91,4 +91,4 @@ The driver also lacks the packed vertex format R11G11B10, which OpenGL 4.4 requi
 
 ## Licence
 
-MIT, see `LICENSE`. The kernel module in `kmod/` is GPL-2.0 (`kmod/LICENSE`), and `third_party/virglrenderer` keeps its own MIT notice (`COPYING`).
+MIT, see `LICENSE`. The kernel module in `kmod/` is GPL-2.0 (`kmod/LICENSE`). `wulkan-host.exe` contains virglrenderer, which is MIT with its own notice (`COPYING` there).

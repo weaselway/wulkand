@@ -102,8 +102,8 @@ resource_unref(struct resource *res)
    if (!res || InterlockedDecrement(&res->refs))
       return;
    wk_block_unref(res->blob.block);
-   if (res->blob.u.fd >= 0)
-      os_close_fd(res->blob.u.fd);
+   if (res->blob.handle)
+      CloseHandle(res->blob.handle);
    free(res);
 }
 
@@ -215,7 +215,7 @@ context_thread(void *arg)
       case WK_CTX_ATTACH:
          /* the context that created the resource has it already */
          if (vkr && work->res && !vkr_context_get_resource(vkr, res_id) &&
-             !vkr_context_import_resource(vkr, res_id, &work->res->blob, work->res->size))
+             !vkr_context_import_blob(vkr, res_id, &work->res->blob, work->res->size))
             fprintf(stderr, "context %u: cannot attach resource %u\n", ctx->id, res_id);
          break;
       case WK_CTX_DETACH:

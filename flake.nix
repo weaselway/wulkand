@@ -5,6 +5,16 @@
   inputs = {
     dxgdrm.url = "github:weaselway/dxgdrm";
     nixpkgs.follows = "dxgdrm/nixpkgs";
+    # Venus for wulkan-host: upstream plus the Windows port.
+    virglrenderer = {
+      url = "github:weaselway/virglrenderer/wulkan";
+      flake = false;
+    };
+    # The version in virglrenderer's subprojects/venus-protocol.wrap.
+    venus-protocol = {
+      url = "git+https://gitlab.freedesktop.org/virgl/venus-protocol.git?ref=refs/tags/v1.1.3";
+      flake = false;
+    };
   };
 
   outputs =
@@ -12,6 +22,8 @@
       self,
       nixpkgs,
       dxgdrm,
+      virglrenderer,
+      venus-protocol,
     }:
     let
       inherit (nixpkgs) lib;
@@ -110,14 +122,14 @@
             fileset = lib.fileset.unions [
               ./host
               ./proto
-              ./third_party
             ];
           };
-          nativeBuildInputs = [ pkgs.python3 ];
+          nativeBuildInputs = [ (pkgs.python3.withPackages (p: [ p.mako ])) ];
           buildInputs = [ mingw.windows.pthreads ];
           makeFlags = [
             "-C host"
-            "VULKAN_HEADERS=${pkgs.vulkan-headers}/include"
+            "VIRGLRENDERER=${virglrenderer}"
+            "VENUS_PROTOCOL=${venus-protocol}"
           ];
           enableParallelBuilding = true;
           installPhase = "install -D build/host/wulkan-host.exe $out/bin/wulkan-host.exe";
