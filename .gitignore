@@ -2,6 +2,7 @@ build/
 guest/wulkand
 test/*.h
 test/dmabuf
+test/submit
 test/present
 test/*.exe
 out/

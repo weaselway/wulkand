@@ -8,6 +8,9 @@ run: dmabuf
 dmabuf: dmabuf.c clip_vert.h pattern_frag.h
 	$(CC) $(CFLAGS) -o $@ $< -lvulkan
 
+submit: submit.c
+	$(CC) $(CFLAGS) -o $@ $< -lvulkan
+
 clip_vert.h: clip.vert
 	glslangValidator -V --vn clip_vert -o $@ $<
 pattern_frag.h: pattern.frag
