@@ -37,6 +37,8 @@ clean:
 	rm -rf $(B)
 -include $(OBJ:.o=.d)
 .PHONY: all test clean
-test: $(B)/pool_test.exe
+test: $(B)/pool_test.exe $(B)/d3d12_test.exe
 $(B)/pool_test.exe: wk_pool.c wk_pool.h
 	$(CC) -O2 -g -DWK_POOL_TEST -o $@ $< -static
+$(B)/d3d12_test.exe: wk_d3d12.c wk_d3d12.h $(B)/gen/stamp
+	$(CC) -O2 -g $(INC) -DWK_D3D12_TEST -o $@ $< $(LIBS)
