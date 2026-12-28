@@ -402,6 +402,11 @@ main(int argc, char **argv)
       die("bad hello");
    hello.section[sizeof(hello.section) - 1] = 0;
    HANDLE section = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, hello.section);
+   if (!section) {
+      /* names are case-sensitive, and WSL before 3.1 has the VM id in upper case */
+      CharUpperBuffA(hello.section + strlen("WSL\\"), 36);
+      section = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, hello.section);
+   }
    void *base = section ? MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, hello.pool_size)
                         : NULL;
    if (!base) {
