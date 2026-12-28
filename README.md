@@ -81,10 +81,9 @@ Each is the average of two interleaved runs. Mesa (26.2.4 and 26.2.8) and sway (
 
 ### Intel
 
-The host works around three bugs of Intel's Windows driver, and only there:
+The host works around two bugs of Intel's Windows driver, and only there:
 
-- The driver mixes up a destroyed object with a new one that gets the same handle. So the host keeps small destroyed objects (image views, pipelines, samplers) until the client's device is destroyed, which makes long-running clients grow.
-- The driver crashes on push descriptor layouts with binding flags. The host removes the flags.
+- The driver keeps a pointer to the binding flags of a push descriptor layout and reads it again in `vkCreatePipelineLayout`. The host has freed that memory by then, so the driver crashes at random. The host removes the flags.
 - The driver ignores `vkCmdSetDepthClipNegativeOneToOneEXT`. The host hides that feature.
 
 The driver also lacks the packed vertex format R11G11B10, which OpenGL 4.4 requires, so Zink reports OpenGL 4.3. With the `MESA_EXTENSION_OVERRIDE` setting above, Zink reports 4.6, but a program that uses this vertex format can draw wrong output or crash. OpenGL 4.4 to 4.6 is untested.
