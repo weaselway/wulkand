@@ -70,11 +70,11 @@
     "virglrenderer": {
       "flake": false,
       "locked": {
-        "lastModified": 1798494378,
-        "narHash": "sha256-NO/VEZ1BtWE9ND3LxB42OPejY3Eeo6o6S9W18YC4cik=",
+        "lastModified": 1798497870,
+        "narHash": "sha256-Y7gh6KV6oiUGYksq1mgEkuSudABaBP3aoN4vLmlN9lE=",
         "owner": "weaselway",
         "repo": "virglrenderer",
-        "rev": "a213f96adf49947efc5bcc2c0011b89e2a0b40b5",
+        "rev": "04142a5f62f3a5df7ec455ac38f2afa961d43296",
         "type": "github"
       },
       "original": {
