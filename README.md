@@ -22,7 +22,7 @@ The module also is a display, so a compositor finds a virtual screen on the same
 
 - x86-64 Windows with WSL2 and WSLg, whose shared memory mount holds the pool.
 - A Windows Vulkan driver with `VK_KHR_external_memory_win32` and `VK_EXT_external_memory_host`. If one is missing, `wulkan-host.exe` says so in its log. Scanout buffers also need the import of Direct3D 12 resources.
-- Mesa in the distro with the `virtio` Vulkan driver and Zink. Mesa 26.2.4 and 26.3.2 are tested.
+- Mesa in the distro with the `virtio` Vulkan driver and Zink. It has to be Mesa 26.3 or newer; the host no longer supports the way 26.2 submits work.
 
 ## Build
 
@@ -55,7 +55,8 @@ export MESA_EXTENSION_OVERRIDE=+GL_ARB_vertex_type_10f_11f_11f_rev   # only for 
 - `make -C test` runs a two-process dma-buf test. One process draws, the other imports the buffer and a sync file and compares every byte. It covers four formats, tiled and linear.
 - `test/compositor.sh <vulkan|gles2> <name> <client>` runs headless sway with a client and takes a screenshot.
 - `test/kms.sh <vulkan|gles2> <name> <client>` runs sway on the virtual display, with `test/present.c` as the presenter, and reads the texture of the frame on Windows. Build its programs with `make -C test kms`.
-- `make -C host test` builds a test of the pool's allocator, `pool_test.exe`.
+- `make -C test submit` builds a program that measures the time from a small submit until the CPU knows that the GPU has finished it. `submit hang` waits forever: kill it to test that the host cleans up after a dead client.
+- `make -C host test` builds two Windows programs: `pool_test.exe` tests the pool's allocator, and `d3d12_test.exe` removes the D3D12 device, as a GPU reset does, and checks that the host gets a new one.
 
 ## Benchmarks
 
