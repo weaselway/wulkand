@@ -7,7 +7,7 @@
     nixpkgs.follows = "dxgdrm/nixpkgs";
     # Venus for wulkan-host: upstream plus the Windows port.
     virglrenderer = {
-      url = "github:weaselway/virglrenderer/wulkan";
+      url = "github:weaselway/virglrenderer";
       flake = false;
     };
     # The version in virglrenderer's subprojects/venus-protocol.wrap.

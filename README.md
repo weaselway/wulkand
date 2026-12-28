@@ -4,7 +4,7 @@ wulkan runs Mesa's Venus (Vulkan over virtio-gpu) and Zink (OpenGL on Vulkan) in
 
 ## How it works
 
-`host/` builds `wulkan-host.exe`, a normal Windows process that contains the Venus part of [virglrenderer](https://github.com/weaselway/virglrenderer) (branch `wulkan`: upstream plus the Windows port). It connects to the VM over a Hyper-V socket (vsock on the Linux side) and executes the Vulkan commands.
+`host/` builds `wulkan-host.exe`, a normal Windows process that contains the Venus part of [virglrenderer](https://github.com/weaselway/virglrenderer) (upstream plus the Windows port). It connects to the VM over a Hyper-V socket (vsock on the Linux side) and executes the Vulkan commands.
 
 `kmod/` is a DRM driver that offers the virtio_gpu user space interface under the driver name `virtio_gpu`, so an unpatched Mesa uses it. It forwards commands over the socket, and implements fences and dma-buf.
 

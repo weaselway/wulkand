@@ -79,7 +79,6 @@
       },
       "original": {
         "owner": "weaselway",
-        "ref": "wulkan",
         "repo": "virglrenderer",
         "type": "github"
       }
