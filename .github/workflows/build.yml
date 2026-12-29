@@ -29,14 +29,14 @@ jobs:
 
       - name: Build the modules and the host
         run: |
-          nix build --print-build-logs --out-link modules .#wulkan-modules
-          nix build --print-build-logs --out-link host .#wulkan-host
+          nix build --print-build-logs --out-link result-modules .#wulkan-modules
+          nix build --print-build-logs --out-link result-host .#wulkan-host
 
       - name: Pack the release files
         run: |
           mkdir dist
           # One tarball per kernel, laid out like dxgdrm's for `modprobe -d`.
-          for dir in modules/lib/modules/*; do
+          for dir in result-modules/lib/modules/*; do
             release="${dir##*/}"
             # vermagic has to be the release in the tarball's name.
             vermagic="$(modinfo -F vermagic "${dir}/extra/wulkan.ko" | cut -d' ' -f1)"
@@ -44,14 +44,14 @@ jobs:
               echo "vermagic is '${vermagic}', expected '${release}'" >&2
               exit 1
             fi
-            tar -C modules -h --owner=0 --group=0 --mode=u+w \
+            tar -C result-modules -h --owner=0 --group=0 --mode=u+w \
               -czf "dist/wulkan-amd64-${release}.tar.gz" "lib/modules/${release}" lib/udev
           done
           # Static, and not from Nix, so that it runs on any distro.
           make -C guest CFLAGS='-O2 -Wall -Wextra -static'
-          cp guest/wulkand host/bin/wulkan-host.exe dist/
+          cp guest/wulkand result-host/bin/wulkan-host.exe dist/
           cp LICENSE dist/LICENSE
-          cp host/share/licenses/virglrenderer/COPYING dist/LICENSE.virglrenderer
+          cp result-host/share/licenses/virglrenderer/COPYING dist/LICENSE.virglrenderer
 
       - uses: actions/upload-artifact@v7
         with:
