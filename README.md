@@ -28,6 +28,8 @@ The module also is a display, so a compositor finds a virtual screen on the same
 
 `nix build` builds all parts, the module for each supported WSL kernel. [Weaselway](https://github.com/weaselway/weaselway) uses that package.
 
+The [releases](https://github.com/weaselway/wulkand/releases) have the same parts for distros without Nix: one tarball with the module per WSL kernel, a statically linked `wulkand` and `wulkan-host.exe`.
+
 Without Nix, build in the distro. The Windows part uses mingw-w64, Python with mako, and checkouts of virglrenderer and venus-protocol next to this one (`host/Makefile` has their paths). The module needs a built kernel tree that matches `uname -r` and the compiler that built it. WSL's kernels lack `drm_kms_helper`, and some all of DRM, so the tree has to build those as modules first; `flake.nix` shows how.
 
 ```sh

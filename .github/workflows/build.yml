@@ -1,0 +1,80 @@
+# Builds wulkan's module for every WSL kernel dxgdrm knows, wulkand and
+# wulkan-host.exe. A v* tag also publishes them as a release, for installs
+# without Nix.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: cachix/install-nix-action@v31.11.1
+
+      # Without a token (pull requests from forks) the cache is only read from.
+      - uses: cachix/cachix-action@v17
+        with:
+          name: weaselway
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Build the modules and the host
+        run: |
+          nix build --print-build-logs --out-link modules .#wulkan-modules
+          nix build --print-build-logs --out-link host .#wulkan-host
+
+      - name: Pack the release files
+        run: |
+          mkdir dist
+          # One tarball per kernel, laid out like dxgdrm's for `modprobe -d`.
+          for dir in modules/lib/modules/*; do
+            release="${dir##*/}"
+            # vermagic has to be the release in the tarball's name.
+            vermagic="$(modinfo -F vermagic "${dir}/extra/wulkan.ko" | cut -d' ' -f1)"
+            if [ "${vermagic}" != "${release}" ]; then
+              echo "vermagic is '${vermagic}', expected '${release}'" >&2
+              exit 1
+            fi
+            tar -C modules -h --owner=0 --group=0 --mode=u+w \
+              -czf "dist/wulkan-amd64-${release}.tar.gz" "lib/modules/${release}" lib/udev
+          done
+          # Static, and not from Nix, so that it runs on any distro.
+          make -C guest CFLAGS='-O2 -Wall -Wextra -static'
+          cp guest/wulkand host/bin/wulkan-host.exe dist/
+          cp LICENSE dist/LICENSE
+          cp host/share/licenses/virglrenderer/COPYING dist/LICENSE.virglrenderer
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wulkan
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: wulkan
+          path: dist
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "${TAG}" --verify-tag --generate-notes dist/*

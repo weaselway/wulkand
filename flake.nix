@@ -132,7 +132,10 @@
             "VENUS_PROTOCOL=${venus-protocol}"
           ];
           enableParallelBuilding = true;
-          installPhase = "install -D build/host/wulkan-host.exe $out/bin/wulkan-host.exe";
+          installPhase = ''
+            install -D build/host/wulkan-host.exe $out/bin/wulkan-host.exe
+            install -Dm644 ${virglrenderer}/COPYING $out/share/licenses/virglrenderer/COPYING
+          '';
         };
       };
     };
